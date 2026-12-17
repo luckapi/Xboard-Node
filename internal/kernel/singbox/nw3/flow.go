@@ -83,19 +83,30 @@ func newPacketConn(ctx context.Context, conn *readyConn, destination M.Socksaddr
 }
 
 func (p *packetConn) HandshakeSuccess() error {
-	if err := p.readyConn.HandshakeSuccess(); err != nil {
-		return err
-	}
 	if p.router != nil {
 		p.mu.Lock()
 		p.flow = p.router.Register(p.id)
 		p.mu.Unlock()
+	}
+	if err := p.readyConn.HandshakeSuccess(); err != nil {
+		return err
+	}
+	if p.router != nil {
 		go func() { var data [1]byte; _, _ = p.Conn.Read(data[:]); _ = p.Close() }()
 	}
 	return nil
 }
 
 func (p *packetConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	payload, err := p.readBody()
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	_, err = buffer.Write(payload)
+	return p.destination, err
+}
+
+func (p *packetConn) readBody() ([]byte, error) {
 	p.readMu.Lock()
 	defer p.readMu.Unlock()
 	var payload []byte
@@ -110,14 +121,14 @@ func (p *packetConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 		var err error
 		payload, err = wire.ReadUoT(p.Conn)
 		if err != nil {
-			return M.Socksaddr{}, err
+			return nil, err
 		}
 	} else {
 		p.mu.Lock()
 		flow, deadline := p.flow, p.readDeadline
 		p.mu.Unlock()
 		if flow == nil {
-			return M.Socksaddr{}, io.ErrClosedPipe
+			return nil, io.ErrClosedPipe
 		}
 		if deadline.IsZero() {
 			deadline = time.Now().Add(120 * time.Second)
@@ -126,29 +137,31 @@ func (p *packetConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 		defer timer.Stop()
 		select {
 		case payload = <-flow.C:
-			flow.ReleasePacket(payload)
 		case <-flow.Done():
-			return M.Socksaddr{}, net.ErrClosed
+			return nil, net.ErrClosed
 		case <-p.done:
-			return M.Socksaddr{}, net.ErrClosed
+			return nil, net.ErrClosed
 		case <-p.ctx.Done():
-			return M.Socksaddr{}, p.ctx.Err()
+			return nil, p.ctx.Err()
 		case <-timer.C:
-			return M.Socksaddr{}, os.ErrDeadlineExceeded
+			return nil, os.ErrDeadlineExceeded
 		}
 	}
-	_, err := buffer.Write(payload)
-	return p.destination, err
+	return payload, nil
 }
 
 func (p *packetConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
 	defer buffer.Release()
+	return p.writeBody(buffer.Bytes())
+}
+
+func (p *packetConn) writeBody(body []byte) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	if p.router != nil {
-		return p.router.Send(p.id, buffer.Bytes())
+		return p.router.Send(p.id, body)
 	}
-	return wire.WriteUoT(p.Conn, buffer.Bytes())
+	return wire.WriteUoT(p.Conn, body)
 }
 
 func (p *packetConn) Close() error {

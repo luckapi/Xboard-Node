@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cedar2025/xboard-node/internal/device"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
@@ -65,10 +66,11 @@ type NodeEntry struct {
 // KernelOverride holds the subset of KernelConfig that is useful to override
 // per-node. Only non-zero fields replace the global value.
 type KernelOverride struct {
-	ConfigDir    string `yaml:"config_dir,omitempty"`
-	GeoDataDir   string `yaml:"geo_data_dir,omitempty"`
-	LogLevel     string `yaml:"log_level,omitempty"`
-	CustomConfig string `yaml:"custom_config,omitempty"`
+	SudokuTrustedProxies []string `yaml:"sudoku_trusted_proxies,omitempty"`
+	ConfigDir            string   `yaml:"config_dir,omitempty"`
+	GeoDataDir           string   `yaml:"geo_data_dir,omitempty"`
+	LogLevel             string   `yaml:"log_level,omitempty"`
+	CustomConfig         string   `yaml:"custom_config,omitempty"`
 }
 
 // RuntimeConfig tunes Go runtime memory behaviour.
@@ -93,12 +95,13 @@ type RuntimeConfig struct {
 }
 
 type PanelConfig struct {
-	URL       string `yaml:"url"`
-	Token     string `yaml:"token"`
-	TokenEnv  string `yaml:"token_env,omitempty"`
-	NodeID    int    `yaml:"node_id"`
-	NodeType  string `yaml:"node_type"`
-	MachineID int    `yaml:"-"`
+	URL         string `yaml:"url"`
+	Token       string `yaml:"token"`
+	TokenEnv    string `yaml:"token_env,omitempty"`
+	BearerToken bool   `yaml:"bearer_token,omitempty"`
+	NodeID      int    `yaml:"node_id"`
+	NodeType    string `yaml:"node_type"`
+	MachineID   int    `yaml:"-"`
 }
 
 type NodeConfig struct {
@@ -118,9 +121,13 @@ type WSConfig struct {
 }
 
 type KernelConfig struct {
-	Type      string `yaml:"type"` // "singbox" or "xray"
-	ConfigDir string `yaml:"config_dir"`
-	LogLevel  string `yaml:"log_level"`
+	DeviceGate           *device.Gate `yaml:"-" json:"-"`
+	SudokuRelayDeviceIP  bool         `yaml:"sudoku_relay_device_ip,omitempty"`
+	SudokuProxyObserve   bool         `yaml:"sudoku_proxy_observe,omitempty"`
+	SudokuTrustedProxies []string     `yaml:"sudoku_trusted_proxies,omitempty"`
+	Type                 string       `yaml:"type"` // "singbox" or "xray"
+	ConfigDir            string       `yaml:"config_dir"`
+	LogLevel             string       `yaml:"log_level"`
 
 	// GeoDataDir is the directory that contains GeoIP/GeoSite database files.
 	// For sing-box: geoip.db and geosite.db (geoip2-format).
@@ -141,7 +148,8 @@ type KernelConfig struct {
 	// that is deep-merged into the auto-generated config. This enables full
 	// customization of dns, outbounds, endpoints, route, experimental, etc.
 	// Compatible with V2bX OriginalPath format.
-	CustomConfig string `yaml:"custom_config"`
+	CustomConfig    string          `yaml:"custom_config"`
+	OutboundNetwork OutboundNetwork `yaml:"-"`
 
 	// BlockList enables node-side website blocking from line-based lists such
 	// as Rakau/blockList. Each non-empty, non-comment line is converted to a
@@ -257,6 +265,9 @@ func LoadRoot(path string) (*RootConfig, error) {
 
 	rc.setDefaultsFrom(baseDir)
 
+	if err := rc.loadOutboundNetwork(path); err != nil {
+		return nil, err
+	}
 	if err := rc.validateRoot(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
@@ -779,6 +790,9 @@ func (c *Config) ExpandNodes() []*Config {
 
 		// Per-node kernel overrides
 		if entry.Kernel != nil {
+			if entry.Kernel.SudokuTrustedProxies != nil {
+				nodeCfg.Kernel.SudokuTrustedProxies = entry.Kernel.SudokuTrustedProxies
+			}
 			if entry.Kernel.ConfigDir != "" {
 				nodeCfg.Kernel.ConfigDir = entry.Kernel.ConfigDir
 				if nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {

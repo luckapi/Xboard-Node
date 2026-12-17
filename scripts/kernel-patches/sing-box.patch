@@ -1453,3 +1453,97 @@ index 0673dde..3221b60 100644
  func (r *Router) NeedFindNeighbor() bool {
  	return r.needFindNeighbor
  }
+diff --git a/protocol/anytls/inbound.go b/protocol/anytls/inbound.go
+--- a/protocol/anytls/inbound.go
++++ b/protocol/anytls/inbound.go
+@@ -8,1 +8,2 @@
+-	"github.com/sagernet/sing-box/adapter"
++	"github.com/cedar2025/xboard-node/pkg/proxyframe"
++	"github.com/sagernet/sing-box/adapter"
+@@ -103,1 +104,2 @@
+-		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
++		ctx, conn = proxyframe.WithStream(ctx, conn)
++		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
+diff --git a/protocol/shadowsocks/inbound.go b/protocol/shadowsocks/inbound.go
+--- a/protocol/shadowsocks/inbound.go
++++ b/protocol/shadowsocks/inbound.go
+@@ -8,1 +8,2 @@
+-	"github.com/sagernet/sing-box/adapter"
++	"github.com/cedar2025/xboard-node/pkg/proxyframe"
++	"github.com/sagernet/sing-box/adapter"
+@@ -112,1 +113,2 @@
+-	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
++	ctx, conn = proxyframe.WithStream(ctx, conn)
++	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
+@@ -125,1 +127,8 @@
+-	err := h.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
++	offset := proxyframe.DatagramOffset(buffer.Bytes())
++	if offset < 0 {
++		buffer.Release()
++		return
++	}
++	ctx := proxyframe.WithIP(h.ctx, proxyframe.DatagramSource(buffer.Bytes(), offset))
++	buffer.Advance(offset)
++	err := h.service.NewPacket(ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
+diff --git a/protocol/shadowsocks/inbound_multi.go b/protocol/shadowsocks/inbound_multi.go
+--- a/protocol/shadowsocks/inbound_multi.go
++++ b/protocol/shadowsocks/inbound_multi.go
+@@ -10,1 +10,2 @@
+-	"github.com/sagernet/sing-box/adapter"
++	"github.com/cedar2025/xboard-node/pkg/proxyframe"
++	"github.com/sagernet/sing-box/adapter"
+@@ -156,1 +157,2 @@
+-	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
++	ctx, conn = proxyframe.WithStream(ctx, conn)
++	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
+@@ -169,1 +171,8 @@
+-	err := h.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
++	offset := proxyframe.DatagramOffset(buffer.Bytes())
++	if offset < 0 {
++		buffer.Release()
++		return
++	}
++	ctx := proxyframe.WithIP(h.ctx, proxyframe.DatagramSource(buffer.Bytes(), offset))
++	buffer.Advance(offset)
++	err := h.service.NewPacket(ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
+diff --git a/protocol/shadowsocks/inbound_relay.go b/protocol/shadowsocks/inbound_relay.go
+--- a/protocol/shadowsocks/inbound_relay.go
++++ b/protocol/shadowsocks/inbound_relay.go
+@@ -9,1 +9,2 @@
+-	"github.com/sagernet/sing-box/adapter"
++	"github.com/cedar2025/xboard-node/pkg/proxyframe"
++	"github.com/sagernet/sing-box/adapter"
+@@ -103,1 +104,2 @@
+-	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
++	ctx, conn = proxyframe.WithStream(ctx, conn)
++	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
+@@ -116,1 +118,8 @@
+-	err := h.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
++	offset := proxyframe.DatagramOffset(buffer.Bytes())
++	if offset < 0 {
++		buffer.Release()
++		return
++	}
++	ctx := proxyframe.WithIP(h.ctx, proxyframe.DatagramSource(buffer.Bytes(), offset))
++	buffer.Advance(offset)
++	err := h.service.NewPacket(ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
+diff --git a/protocol/mieru/inbound.go b/protocol/mieru/inbound.go
+--- a/protocol/mieru/inbound.go
++++ b/protocol/mieru/inbound.go
+@@ -11,1 +11,2 @@
+-	"github.com/sagernet/sing-box/adapter"
++	"github.com/cedar2025/xboard-node/pkg/proxyframe"
++	"github.com/sagernet/sing-box/adapter"
+@@ -30,1 +31,2 @@
+-	"google.golang.org/protobuf/proto"
++	"github.com/enfein/mieru/v3/pkg/sockopts"
++	"google.golang.org/protobuf/proto"
+@@ -147,1 +149,2 @@
+-		metadata.Source = M.SocksaddrFromNet(remoteAddr)
++		ctx, remoteAddr = proxyframe.WithPeer(ctx, remoteAddr)
++		metadata.Source = M.SocksaddrFromNet(remoteAddr)
+@@ -301,1 +304,3 @@
+-		Config: &mierupb.ServerConfig{
++		StreamListenerFactory: &proxyframe.Factory{ListenConfig: net.ListenConfig{Control: sockopts.DefaultListenerControl()}},
++		PacketListenerFactory: &proxyframe.Factory{ListenConfig: net.ListenConfig{Control: sockopts.DefaultListenerControl()}},
++		Config: &mierupb.ServerConfig{

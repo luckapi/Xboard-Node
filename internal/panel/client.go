@@ -29,12 +29,13 @@ var (
 // When machineID > 0 the client uses machine-level authentication
 // (machine_id + token) instead of the legacy (token + node_type) scheme.
 type Client struct {
-	baseURL    string
-	token      string
-	nodeID     int
-	nodeType   string
-	machineID  int
-	httpClient *http.Client
+	baseURL     string
+	token       string
+	bearerToken bool
+	nodeID      int
+	nodeType    string
+	machineID   int
+	httpClient  *http.Client
 
 	configETag string
 	userETag   string
@@ -46,33 +47,43 @@ type Client struct {
 
 // NewClient creates a new panel API client.
 func NewClient(cfg config.PanelConfig) *Client {
-	return &Client{
-		baseURL:   strings.TrimRight(cfg.URL, "/"),
-		token:     cfg.Token,
-		nodeID:    cfg.NodeID,
-		nodeType:  cfg.NodeType,
-		machineID: cfg.MachineID,
+	c := &Client{
+		baseURL:     strings.TrimRight(cfg.URL, "/"),
+		token:       cfg.Token,
+		bearerToken: cfg.BearerToken && cfg.MachineID == 0,
+		nodeID:      cfg.NodeID,
+		nodeType:    cfg.NodeType,
+		machineID:   cfg.MachineID,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
+				DialContext:         dialPanel,
+				ForceAttemptHTTP2:   true,
 				MaxIdleConns:        10,
 				MaxIdleConnsPerHost: 10,
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
 	}
+	if c.bearerToken {
+		c.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return c
 }
 
 // ForNode returns a new client bound to a specific node_id, sharing the
 // same base URL, auth and HTTP transport. ETags and metric counters start fresh.
 func (c *Client) ForNode(nodeID int) *Client {
 	return &Client{
-		baseURL:    c.baseURL,
-		token:      c.token,
-		nodeID:     nodeID,
-		nodeType:   c.nodeType,
-		machineID:  c.machineID,
-		httpClient: c.httpClient,
+		baseURL:     c.baseURL,
+		token:       c.token,
+		bearerToken: c.bearerToken,
+		nodeID:      nodeID,
+		nodeType:    c.nodeType,
+		machineID:   c.machineID,
+		httpClient:  c.httpClient,
 	}
 }
 
@@ -99,6 +110,10 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	var hs HandshakeResponse
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
+	}
+	if c.bearerToken {
+		// VxxPN credentials must never enter the XB WebSocket query string.
+		hs.WebSocket.Enabled = false
 	}
 	c.trafficBatchDedup.Store(hs.TrafficBatchDedup)
 	return &hs, nil
@@ -372,7 +387,9 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 
 // injectAuth writes authentication fields into a payload map.
 func (c *Client) injectAuth(m map[string]interface{}) {
-	m["token"] = c.token
+	if !c.bearerToken {
+		m["token"] = c.token
+	}
 	if c.machineID > 0 {
 		m["machine_id"] = c.machineID
 		if c.nodeID > 0 {
@@ -389,7 +406,9 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 // authQuery builds URL query parameters for GET requests.
 func (c *Client) authQuery() url.Values {
 	q := url.Values{}
-	q.Set("token", c.token)
+	if !c.bearerToken {
+		q.Set("token", c.token)
+	}
 	if c.machineID > 0 {
 		q.Set("machine_id", strconv.Itoa(c.machineID))
 		if c.nodeID > 0 {
@@ -449,6 +468,9 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if c.bearerToken {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}

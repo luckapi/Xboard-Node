@@ -9,6 +9,88 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 )
 
+func TestVNodeSameNodeIndependentReports(t *testing.T) {
+	reports := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if r.URL.Query().Has("token") || (auth != "Bearer first" && auth != "Bearer second") {
+			t.Error("invalid instance authentication")
+		}
+		switch r.URL.Path {
+		case "/api/v2/server/handshake":
+			w.Write([]byte(`{"traffic_batch_dedup":true,"websocket":{"enabled":true}}`))
+		case "/api/v1/server/UniProxy/config":
+			w.Write([]byte(`{"protocol":"nw3","server_port":36206,"networkSettings":{"cipher":"aes","grade":"core","udp_mode":"socket","morph":true}}`))
+		case "/api/v1/server/UniProxy/user":
+			if r.Header.Get("If-None-Match") == auth {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", auth)
+			w.Write([]byte(`{"users":[{"id":7,"device_limit":2,"speed_limit":0,"uuid":"aaaaaaaa-1111-2222-3333-444444444444"}]}`))
+		case "/api/v2/server/report":
+			var body map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["token"] != nil ||
+				string(body["traffic_batch_id"]) != `"same-batch"` || string(body["node_id"]) != "206" || string(body["traffic"]) != `{"7":[17,23]}` {
+				t.Errorf("incorrect report: %v", err)
+			}
+			reports <- auth
+			w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	for _, token := range []string{"first", "second"} {
+		c := NewClient(config.PanelConfig{URL: server.URL, Token: token, NodeID: 206, NodeType: "nw3", BearerToken: true})
+		if hs, err := c.Handshake(); err != nil || hs.WebSocket.Enabled || !c.SupportsTrafficBatchDedup() {
+			t.Fatalf("expected REST and batch support: %v", err)
+		}
+		cfg, err := c.GetConfig()
+		if err != nil || cfg.NetworkSettings["udp_mode"] != "socket" || cfg.NetworkSettings["cipher"] != "aes" || cfg.NetworkSettings["grade"] != "core" || cfg.NetworkSettings["morph"] != true {
+			t.Fatalf("config: %v %v", cfg, err)
+		}
+		if u, err := c.GetUsers(); err != nil || len(u) != 1 || u[0].DeviceLimit != 2 {
+			t.Fatalf("users: %v %v", u, err)
+		}
+		if u, err := c.GetUsers(); err != nil || u != nil {
+			t.Fatalf("unchanged users: %v %v", u, err)
+		}
+		if err := c.ReportBatch("same-batch", map[int][2]int64{7: {17, 23}}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(reports) != 2 || <-reports == <-reports {
+		t.Fatal("reports must retain per-VPS identity")
+	}
+}
+
+func TestBearerTokenIsNotInQueryOrJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer instance-secret" || r.URL.Query().Has("token") {
+			t.Errorf("unexpected authorization fields for %s", r.Method)
+		}
+		if r.Method == "POST" {
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode payload: %v", err)
+			}
+			if _, exists := payload["token"]; exists || payload["node_id"] != float64(1) {
+				t.Errorf("wrong report identity fields")
+			}
+		}
+		w.Write([]byte(`{"protocol":"vless"}`))
+	}))
+	defer server.Close()
+	client := NewClient(config.PanelConfig{URL: server.URL, Token: "instance-secret", BearerToken: true, NodeID: 1, NodeType: "vless"})
+	if _, err := client.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetConfig(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 	ts := httptest.NewServer(handler)
 	client := NewClient(config.PanelConfig{
@@ -135,7 +217,19 @@ func TestGetUsers_NotModified(t *testing.T) {
 			json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "u1"}}})
 			return
 		}
-		w.WriteHeader(http.StatusNotModified)
+		if r.Header.Get("If-None-Match") != `"u-etag"` {
+			t.Errorf("expected the last user version")
+		}
+		if callCount == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if callCount == 3 {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"u-empty"`)
+		json.NewEncoder(w).Encode(UsersResponse{Users: []User{}})
 	})
 	defer ts.Close()
 
@@ -143,12 +237,19 @@ func TestGetUsers_NotModified(t *testing.T) {
 	if len(users) != 1 {
 		t.Fatalf("first call: got %d users", len(users))
 	}
+	if users, err := client.GetUsers(); err == nil || users != nil {
+		t.Fatalf("failed pull must return an error and no list, got %#v (%v)", users, err)
+	}
 	users, err := client.GetUsers()
 	if err != nil {
-		t.Fatalf("second GetUsers: %v", err)
+		t.Fatalf("GetUsers after recovery: %v", err)
 	}
 	if users != nil {
 		t.Error("expected nil for 304")
+	}
+	users, err = client.GetUsers()
+	if err != nil || users == nil || len(users) != 0 {
+		t.Fatalf("empty 200 must clear users, got %#v (%v)", users, err)
 	}
 }
 

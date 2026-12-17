@@ -21,6 +21,7 @@ SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 SERVICE_MANAGER="systemd"
 OPENRC_WRAPPER_PATH=""
 CLI_PATH="/usr/local/bin/xbctl"
+CLI_ALIAS_PATH="/usr/local/bin/vxx"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
 CLI_BINARY_SOURCE=""
 DEFAULT_HEALTH_PORT=65530
@@ -195,6 +196,12 @@ usage() {
   MODES (auto-detected from --node-id or --machine-id if omitted):
     --mode node      Panel single-node mode (default)
     --mode machine   Panel machine mode
+    --mode vnode     WHMCS registration (explicit mode only)
+
+  REQUIRED FOR WHMCS MODE:
+    --panel          HTTPS API origin
+    --token          Registration code (or set VXXPN_ENROLL_CODE)
+    --node-id        VxxPN main node ID, not a child entry; API selects protocol and kernel
 
   REQUIRED FOR NODE MODE:
     --panel, -a      Panel URL
@@ -344,7 +351,7 @@ parse_args() {
     fi
 
     case "$MODE" in
-        node|machine) ;;
+        node|machine|vnode) ;;
         *)
             log_error "Unsupported mode: $MODE"
             usage
@@ -589,6 +596,14 @@ validate_positive_int() {
 }
 
 validate_install_request() {
+    if [ "$MODE" = vnode ]; then
+        TOKEN="${TOKEN:-${VXXPN_ENROLL_CODE:-}}"
+        unset VXXPN_ENROLL_CODE
+        if [ -n "$MACHINE_ID" ] || [ -n "$NODE_TYPE" ]; then
+            log_error "WHMCS does not accept --machine-id or --node-type"
+            exit 1
+        fi
+    fi
     if [ -z "$PANEL_URL" ]; then
         log_error "Panel URL is required"
         exit 1
@@ -612,7 +627,7 @@ validate_install_request() {
             ;;
     esac
     case "$MODE" in
-        node)
+        node|vnode)
             validate_positive_int "Node ID" "$NODE_ID"
             ;;
         machine)
@@ -730,7 +745,6 @@ render_config() {
         --panel-url "$PANEL_URL"
         --kernel "${KERNEL_TYPE:-singbox}"
         --health-port "${HEALTH_PORT:-0}"
-        --token "$TOKEN"
         --version "$RELEASE_VERSION"
         --output "$TMP_DIR/config.yml"
         --credentials-out "$TMP_DIR/credentials.env"
@@ -762,10 +776,17 @@ render_config() {
     fi
 
     local output
-    output=$("$TMP_DIR/xbctl" "${init_args[@]}") || {
+    if [ "$MODE" = vnode ]; then
+        init_args[1]=vnode-init
+        output=$(printf '%s' "$TOKEN" | "$TMP_DIR/xbctl" "${init_args[@]}") || {
+            log_error "WHMCS registration failed; requires a WHMCS-capable xbctl"
+            exit 1
+        }
+        TOKEN=""
+    elif ! output=$("$TMP_DIR/xbctl" "${init_args[@]}" --token "$TOKEN"); then
         log_error "xbctl config init failed"
         exit 1
-    }
+    fi
 
     INSTANCE_ID=$(echo "$output" | grep '^INSTANCE_ID=' | cut -d= -f2-)
     if [ -n "$BLOCKLIST_URL" ] && ! grep -qx 'BLOCKLIST_REMOTE=true' <<<"$output"; then
@@ -981,6 +1002,19 @@ start_service() {
     fi
 }
 
+install_cli_alias() {
+    if [ -L "$CLI_ALIAS_PATH" ] && [ "$(readlink "$CLI_ALIAS_PATH")" = "$CLI_PATH" ]; then
+        return 0
+    fi
+    if [ -e "$CLI_ALIAS_PATH" ] || [ -L "$CLI_ALIAS_PATH" ]; then
+        log_warn "$CLI_ALIAS_PATH already exists; left unchanged"
+    elif ln -s "$CLI_PATH" "$CLI_ALIAS_PATH"; then
+        log_info "CLI alias: vxx"
+    else
+        log_warn "Could not create the vxx alias; use xbctl"
+    fi
+}
+
 perform_install() {
     validate_install_request
     detect_current_state
@@ -998,6 +1032,7 @@ perform_install() {
     backup_existing_state
     install_staged_files
     start_service
+    install_cli_alias
 
     log_info "Installation succeeded"
     log_info "Service: ${SERVICE_NAME}"
@@ -1041,6 +1076,7 @@ perform_upgrade() {
         show_recent_logs
         return 1
     fi
+    install_cli_alias
     log_info "Upgrade succeeded"
 }
 
@@ -1065,6 +1101,9 @@ perform_uninstall() {
         service_manager_reload || true
     fi
     rm -f "$BINARY_PATH"
+    if [ -L "$CLI_ALIAS_PATH" ] && [ "$(readlink "$CLI_ALIAS_PATH")" = "$CLI_PATH" ]; then
+        rm -f "$CLI_ALIAS_PATH"
+    fi
     rm -f "$CLI_PATH"
     rm -f /usr/bin/xbctl 2>/dev/null || true
     rm -f "$OPENRC_WRAPPER_PATH" 2>/dev/null || true

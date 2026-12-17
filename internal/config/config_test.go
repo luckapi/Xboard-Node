@@ -17,6 +17,34 @@ func writeTemp(t *testing.T, content string) string {
 	return path
 }
 
+func TestSudokuProxyNodeOverrides(t *testing.T) {
+	cfg, err := Load(writeTemp(t, `
+panel:
+  url: "https://panel.example.com"
+  token: "test-token"
+kernel:
+  type: singbox
+  sudoku_trusted_proxies: ["192.0.2.10"]
+nodes:
+  - node_id: 1
+  - node_id: 2
+    kernel:
+      sudoku_trusted_proxies: []
+  - node_id: 3
+    kernel:
+      sudoku_trusted_proxies: ["2001:db8::1"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := cfg.ExpandNodes()
+	if len(nodes) != 3 || len(nodes[1].Kernel.SudokuTrustedProxies) != 0 ||
+		nodes[0].Kernel.SudokuTrustedProxies[0] != "192.0.2.10" ||
+		nodes[2].Kernel.SudokuTrustedProxies[0] != "2001:db8::1" {
+		t.Fatal("unexpected proxy trust inheritance")
+	}
+}
+
 func TestLoad_ValidConfig(t *testing.T) {
 	path := writeTemp(t, `
 panel:
@@ -327,7 +355,6 @@ kernel:
 	}
 }
 
-
 func TestLoadRoot_LegacyConfigNormalizesToSingleInstance(t *testing.T) {
 	path := writeTemp(t, `
 panel:
@@ -471,6 +498,35 @@ instances:
 	}
 	if inst1.Kernel.Type != "xray" {
 		t.Errorf("inst1 kernel.type: got %q, want %q", inst1.Kernel.Type, "xray")
+	}
+}
+
+func TestLoadBlockListDefaultsAndOverrides(t *testing.T) {
+	const panel = "panel:\n  url: https://panel.example.com\n  token: test\n  node_id: 1\n"
+	for _, tc := range []struct {
+		name, yaml, url, path string
+		enabled               bool
+	}{
+		{name: "implicit"},
+		{name: "explicit with no source", yaml: "    enabled: true\n", enabled: true},
+		{name: "disabled", yaml: "    enabled: false\n"},
+		{name: "local only", yaml: "    path: /tmp/rules\n", path: "/tmp/rules", enabled: true},
+		{name: "custom remote", yaml: "    url: https://example.com/rules\n", url: "https://example.com/rules", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := panel
+			if tc.yaml != "" {
+				content += "kernel:\n  blocklist:\n" + tc.yaml
+			}
+			cfg, err := Load(writeTemp(t, content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Kernel.BlockList
+			if got.URL != tc.url || got.Path != tc.path || got.EffectiveEnabled() != tc.enabled {
+				t.Fatalf("blocklist = %+v, enabled=%t", got, got.EffectiveEnabled())
+			}
+		})
 	}
 }
 

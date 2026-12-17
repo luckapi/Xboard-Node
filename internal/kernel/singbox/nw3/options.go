@@ -20,6 +20,10 @@ type Options struct {
 	TLS     *option.InboundTLSOptions `json:"tls"`
 	Morph   *bool                     `json:"morph,omitempty"`
 	Network string                    `json:"network,omitempty"`
+	Version string                    `json:"nw3_version,omitempty"`
+	Cipher  string                    `json:"cipher,omitempty"`
+	Grade   string                    `json:"grade,omitempty"`
+	UDPMode string                    `json:"udp_mode,omitempty"`
 }
 
 func SharedKey(uuid string) (string, error) {

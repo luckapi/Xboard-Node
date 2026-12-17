@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/device"
 	"github.com/cedar2025/xboard-node/internal/machine"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/service"
@@ -47,6 +48,16 @@ func main() {
 		os.Exit(1)
 	}
 	config.InitLogger(instances[0].Log)
+	if url := os.Getenv("VXXPN_DEVICE_REDIS_URL"); url != "" {
+		device.Shared, err = device.New(url)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "device Redis unavailable or misconfigured")
+			os.Exit(1)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go device.Shared.Run(ctx)
+	}
 
 	// Apply runtime memory tuning before anything else allocates.
 	applyRuntimeConfig(instances[0].Runtime)

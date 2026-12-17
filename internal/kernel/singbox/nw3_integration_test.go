@@ -5,12 +5,17 @@ package singbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,10 +73,13 @@ func (q nw3TestQUIC) CloseWithError(code uint64, message string) error {
 func (q nw3TestQUIC) Context() context.Context { return q.conn.Context() }
 func (q nw3TestQUIC) RemoteAddr() net.Addr     { return q.conn.RemoteAddr() }
 
-func nw3Client(t *testing.T, address, key, transport string, masked bool) *vector.Client {
+func nw3ProfileClient(t *testing.T, address, key, transport string, masked, modern bool) *vector.Client {
 	t.Helper()
 	tlsConfig := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, NextProtos: []string{wire.ALPN}}
 	options := vector.Config{SharedKey: key, PortalAddr: address, Morph: masked, TLS: tlsConfig}
+	if !modern {
+		options.MorphCipher, options.MorphGrade, options.UDPMode = morph.CipherChaCha, morph.GradeFull, wire.UDPTarget
+	}
 	if transport == "tcp" {
 		options.DialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
@@ -86,7 +94,11 @@ func nw3Client(t *testing.T, address, key, transport string, masked bool) *vecto
 			t.Cleanup(func() { _ = pc.Close() })
 			var packets net.PacketConn = pc
 			if masked {
-				packets, err = morph.WrapPacketConn(pc, morph.Derive([]byte(key)), true)
+				keys, e := morph.DeriveWithOptions([]byte(key), options.MorphCipher, options.MorphGrade)
+				if e != nil {
+					return nil, e
+				}
+				packets, err = morph.WrapPacketConn(pc, keys, true)
 				if err != nil {
 					return nil, err
 				}
@@ -225,103 +237,185 @@ func TestNW3TLSClientOfferingSessionTickets(t *testing.T) {
 	}
 }
 
+func TestNW3Official361MorphInterop(t *testing.T) {
+	bin := os.Getenv("NW3_REFERENCE")
+	if bin == "" {
+		t.Skip("set NW3_REFERENCE to the official Nowhere 3.6.1 binary")
+	}
+	user := model.UserSpec{ID: 1, UUID: "aaaaaaaa-1111-2222-3333-444444444444"}
+	key, err := nw3.SharedKey(user.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := runtimeCertificate(t)
+	block, _ := pem.Decode(cert.CertPEM)
+	pin := fmt.Sprintf("%x", sha256.Sum256(block.Bytes))
+	for _, network := range []string{"tcp", "udp"} {
+		for _, alg := range []string{"chacha", "aes"} {
+			for _, grade := range []string{"full", "core"} {
+				t.Run(network+"/"+alg+"/"+grade, func(t *testing.T) {
+					var port int
+					if network == "tcp" {
+						ln, err := net.Listen("tcp", "127.0.0.1:0")
+						if err != nil {
+							t.Fatal(err)
+						}
+						port = ln.Addr().(*net.TCPAddr).Port
+						_ = ln.Close()
+					} else {
+						pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+						if err != nil {
+							t.Fatal(err)
+						}
+						port = pc.LocalAddr().(*net.UDPAddr).Port
+						_ = pc.Close()
+					}
+					target := nw3Echo(t, "tcp")
+					server := New(config.KernelConfig{LogLevel: "error", ConfigDir: t.TempDir()})
+					node := &model.NodeSpec{Protocol: "nw3", ServerPort: port, Network: network, TLS: 1,
+						NetworkSettings:  map[string]any{"morph": true, "cipher": alg, "grade": grade},
+						CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{IPCIDRs: []string{"127.0.0.1/32"}}, Action: model.RouteAction{Type: "direct"}}}}
+					if err := server.Start(node, []model.UserSpec{user}, cert); err != nil {
+						t.Fatal(err)
+					}
+					defer server.Stop()
+					q := url.Values{"morph": {"1"}, "cipher": {alg}, "grade": {grade}, "pin": {pin}, "sni": {"localhost"}}
+					vector := fmt.Sprintf("vector://%s@127.0.0.1/%s:%d?%s", key, network, port, q.Encode())
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					defer cancel()
+					destination := net.JoinHostPort(target.Addr.String(), strconv.Itoa(int(target.Port)))
+					if out, err := exec.CommandContext(ctx, bin, "probe", vector, destination).CombinedOutput(); err != nil {
+						t.Fatalf("official reference probe: %v: %s", err, out)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestNW3MultiUserInteropAndTraffic(t *testing.T) {
 	for _, transport := range []string{"tcp", "udp"} {
 		for _, masked := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/morph=%t", transport, masked), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				defer cancel()
-				users := []model.UserSpec{{ID: 1, UUID: "aaaaaaaa-1111-2222-3333-444444444444"}, {ID: 2, UUID: "bbbbbbbb-1111-2222-3333-444444444444"}}
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				port := ln.Addr().(*net.TCPAddr).Port
-				_ = ln.Close()
-				node := &model.NodeSpec{Protocol: "nw3", ServerPort: port, Network: transport, NetworkSettings: map[string]any{"morph": masked}, TLS: 1,
-					CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{IPCIDRs: []string{"127.0.0.1/32"}}, Action: model.RouteAction{Type: "direct"}}}}
-				server := New(config.KernelConfig{LogLevel: "error", ConfigDir: t.TempDir()})
-				if err := server.Start(node, users, runtimeCertificate(t)); err != nil {
-					t.Fatal(err)
-				}
-				defer server.Stop()
-				tcpTarget, udpTarget := nw3Echo(t, "tcp"), nw3Echo(t, "udp")
-				var persistent net.Conn
-				for _, user := range users {
-					key, err := nw3.SharedKey(user.UUID)
+			for _, profile := range []string{"legacy", "socket", "v104-explicit"} {
+				modern := profile != "legacy"
+				t.Run(fmt.Sprintf("%s/morph=%t/%s", transport, masked, profile), func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					users := []model.UserSpec{{ID: 1, UUID: "aaaaaaaa-1111-2222-3333-444444444444"}, {ID: 2, UUID: "bbbbbbbb-1111-2222-3333-444444444444"}}
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
 					if err != nil {
 						t.Fatal(err)
 					}
-					client := nw3Client(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), key, transport, masked)
-					stream, err := client.OpenTCP(ctx, tcpTarget)
-					if err != nil {
-						t.Fatalf("user %d TCP: %v", user.ID, err)
+					port := ln.Addr().(*net.TCPAddr).Port
+					_ = ln.Close()
+					node := &model.NodeSpec{Protocol: "nw3", ServerPort: port, Network: transport, NetworkSettings: map[string]any{"morph": masked}, TLS: 1,
+						CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{IPCIDRs: []string{"127.0.0.1/32"}}, Action: model.RouteAction{Type: "direct"}}}}
+					if profile == "v104-explicit" {
+						node.NetworkSettings["nw3_version"] = "3.6.1"
+					} else if modern {
+						node.NetworkSettings["cipher"] = "aes"
+						node.NetworkSettings["grade"] = "core"
+						node.NetworkSettings["udp_mode"] = "socket"
 					}
-					_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
-					payload := []byte(strings.Repeat("x", user.ID*5))
-					if _, err := stream.Write(payload); err != nil {
+					server := New(config.KernelConfig{LogLevel: "error", ConfigDir: t.TempDir()})
+					if err := server.Start(node, users, runtimeCertificate(t)); err != nil {
 						t.Fatal(err)
 					}
-					got := make([]byte, len(payload))
-					if _, err := io.ReadFull(stream, got); err != nil || !bytes.Equal(got, payload) {
-						t.Fatalf("TCP echo: %q, %v", got, err)
+					defer server.Stop()
+					tcpTarget, udpTarget := nw3Echo(t, "tcp"), nw3Echo(t, "udp")
+					var persistent net.Conn
+					for _, user := range users {
+						key, err := nw3.SharedKey(user.UUID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						client := nw3ProfileClient(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), key, transport, masked, modern)
+						stream, err := client.OpenTCP(ctx, tcpTarget)
+						if err != nil {
+							t.Fatalf("user %d TCP: %v", user.ID, err)
+						}
+						_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+						payload := []byte(strings.Repeat("x", user.ID*5))
+						if _, err := stream.Write(payload); err != nil {
+							t.Fatal(err)
+						}
+						got := make([]byte, len(payload))
+						if _, err := io.ReadFull(stream, got); err != nil || !bytes.Equal(got, payload) {
+							t.Fatalf("TCP echo: %q, %v", got, err)
+						}
+						if user.ID == 2 {
+							persistent = stream
+							defer persistent.Close()
+						} else {
+							_ = stream.Close()
+						}
+						var packet net.Conn
+						targets := []wire.Target{udpTarget}
+						if modern {
+							packet, err = client.OpenUDP(ctx)
+							targets = append(targets, nw3Echo(t, "udp"))
+						} else {
+							packet, err = client.OpenUDPTarget(ctx, udpTarget)
+						}
+						if err != nil {
+							t.Fatalf("user %d UDP: %v", user.ID, err)
+						}
+						_ = packet.SetReadDeadline(time.Now().Add(5 * time.Second))
+						for _, dst := range targets {
+							payload = bytes.Repeat([]byte{byte(user.ID)}, 4096/len(targets))
+							if modern {
+								header, err := wire.AppendTarget(nil, dst)
+								if err != nil {
+									t.Fatal(err)
+								}
+								payload = append(header, payload...)
+							}
+							if _, err := packet.Write(payload); err != nil {
+								t.Fatal(err)
+							}
+							got = make([]byte, 65535)
+							n, err := packet.Read(got)
+							if err != nil || !bytes.Equal(got[:n], payload) {
+								t.Fatalf("UDP echo: n=%d error=%v", n, err)
+							}
+						}
+						_ = packet.Close()
 					}
-					if user.ID == 2 {
-						persistent = stream
-						defer persistent.Close()
-					} else {
-						_ = stream.Close()
+					deadline := time.Now().Add(time.Second)
+					for {
+						traffic, _, _, err := server.GetUserTraffic(ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if traffic[1] == [2]int64{4101, 4101} && traffic[2] == [2]int64{4106, 4106} {
+							break
+						}
+						if time.Now().After(deadline) {
+							t.Fatalf("incorrect per-user payload accounting: %v", traffic)
+						}
+						time.Sleep(time.Millisecond)
 					}
-					packet, err := client.OpenUDP(ctx, udpTarget)
-					if err != nil {
-						t.Fatalf("user %d UDP: %v", user.ID, err)
-					}
-					_ = packet.SetReadDeadline(time.Now().Add(5 * time.Second))
-					payload = bytes.Repeat([]byte{byte(user.ID)}, 4096)
-					if _, err := packet.Write(payload); err != nil {
+					if _, _, err := server.UpdateUsers(users[1:]); err != nil {
 						t.Fatal(err)
 					}
-					got = make([]byte, 65535)
-					n, err := packet.Read(got)
-					if err != nil || !bytes.Equal(got[:n], payload) {
-						t.Fatalf("UDP echo: n=%d error=%v", n, err)
+					removedKey, _ := nw3.SharedKey(users[0].UUID)
+					removed := nw3ProfileClient(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), removedKey, transport, masked, modern)
+					deniedCtx, deniedCancel := context.WithTimeout(ctx, time.Second)
+					if conn, err := removed.OpenTCP(deniedCtx, tcpTarget); err == nil {
+						_ = conn.Close()
+						deniedCancel()
+						t.Fatal("removed user's key still authenticates")
 					}
-					_ = packet.Close()
-				}
-				deadline := time.Now().Add(time.Second)
-				for {
-					traffic, _, _, err := server.GetUserTraffic(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if traffic[1] == [2]int64{4101, 4101} && traffic[2] == [2]int64{4106, 4106} {
-						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("incorrect per-user payload accounting: %v", traffic)
-					}
-					time.Sleep(time.Millisecond)
-				}
-				if _, _, err := server.UpdateUsers(users[1:]); err != nil {
-					t.Fatal(err)
-				}
-				removedKey, _ := nw3.SharedKey(users[0].UUID)
-				removed := nw3Client(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), removedKey, transport, masked)
-				deniedCtx, deniedCancel := context.WithTimeout(ctx, time.Second)
-				if conn, err := removed.OpenTCP(deniedCtx, tcpTarget); err == nil {
-					_ = conn.Close()
 					deniedCancel()
-					t.Fatal("removed user's key still authenticates")
-				}
-				deniedCancel()
-				if _, err := persistent.Write([]byte("after")); err != nil {
-					t.Fatalf("unrelated user's connection was interrupted: %v", err)
-				}
-				got := make([]byte, 5)
-				if _, err := io.ReadFull(persistent, got); err != nil || string(got) != "after" {
-					t.Fatalf("after update: %q %v", got, err)
-				}
-			})
+					if _, err := persistent.Write([]byte("after")); err != nil {
+						t.Fatalf("unrelated user's connection was interrupted: %v", err)
+					}
+					got := make([]byte, 5)
+					if _, err := io.ReadFull(persistent, got); err != nil || string(got) != "after" {
+						t.Fatalf("after update: %q %v", got, err)
+					}
+				})
+			}
 		}
 	}
 }

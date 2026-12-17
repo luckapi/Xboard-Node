@@ -139,6 +139,9 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
+	if ld != nil {
+		ld.gate = x.cfg.DeviceGate
+	}
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
 		return err
@@ -148,6 +151,10 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.mu.Lock()
 	old := x.instance
 	oldLD := x.limitDispatcher
+	// Keep counters monotonic across an in-process reload for the traffic tracker.
+	if old != nil {
+		_, _ = x.aggregateStats()
+	}
 	x.instance = inst
 	x.limitDispatcher = ld
 	x.users = users
@@ -155,7 +162,6 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.tls = tls
 	x.protocol = nodeConfig.Protocol
 	x.inboundTag = nodeConfig.Protocol + "-in"
-	x.cumTraffic = make(map[int][2]int64)
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
 	x.running.Store(true)
 	x.mu.Unlock()

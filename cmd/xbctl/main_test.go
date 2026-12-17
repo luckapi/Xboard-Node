@@ -9,6 +9,54 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 )
 
+func TestCLIName(t *testing.T) {
+	for executable, want := range map[string]string{
+		"/usr/local/bin/xbnode": "xbnode",
+		"./xbnode-linux-amd64":  "xbnode",
+		"./xbnode-linux-arm64":  "xbnode",
+		"/usr/local/bin/xbctl":  "xbctl",
+		"/usr/local/bin/vxx":    "vxx",
+		"./xbctl-linux-amd64":   "xbctl",
+	} {
+		if got := cliName(executable); got != want {
+			t.Errorf("cliName(%q) = %q, want %q", executable, got, want)
+		}
+	}
+}
+
+func TestCLIAliasLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	alias, target := filepath.Join(dir, "vxx"), filepath.Join(dir, "xbctl")
+	for i := 0; i < 2; i++ {
+		if err := ensureCLIAlias(alias, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if link, err := os.Readlink(alias); err != nil || link != target {
+		t.Fatalf("alias points to %q: %v", link, err)
+	}
+	if err := removeCLIAlias(alias, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(alias); !os.IsNotExist(err) {
+		t.Fatalf("managed alias was not removed: %v", err)
+	}
+
+	other := filepath.Join(dir, "another-tool")
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureCLIAlias(alias, target); err == nil {
+		t.Fatal("expected existing alias conflict")
+	}
+	if err := removeCLIAlias(alias, target); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := os.Readlink(alias); err != nil || link != other {
+		t.Fatalf("unrelated alias was changed: %q, %v", link, err)
+	}
+}
+
 func TestWriteRootConfigPreservesBlockList(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yml")

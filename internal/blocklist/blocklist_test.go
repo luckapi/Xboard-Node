@@ -2,6 +2,8 @@ package blocklist
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,6 +58,37 @@ func TestLoadRulesDisabled(t *testing.T) {
 	}
 	if len(rules) != 0 {
 		t.Fatalf("rules: got %d, want 0", len(rules))
+	}
+}
+
+func TestLoadRulesKeepsAvailableSource(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/offline" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("edu.cn\ngov.cn\n"))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rules")
+	if err := os.WriteFile(path, []byte("local.example\nedu.cn\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path, url string
+		suffixes  []string
+		wantErr   bool
+	}{
+		{path, server.URL, []string{"edu.cn", "gov.cn", "local.example"}, false},
+		{path, server.URL + "/offline", []string{"edu.cn", "local.example"}, true},
+		{filepath.Join(dir, "missing"), server.URL, []string{"edu.cn", "gov.cn"}, true},
+	} {
+		rules, err := LoadRules(context.Background(), config.BlockListConfig{Path: tc.path, URL: tc.url})
+		if (err != nil) != tc.wantErr || len(rules) != 1 || !equalStrings(rules[0].Match.DomainSuffixes, tc.suffixes) {
+			t.Fatalf("rules=%+v error=%v; want suffixes=%v error=%t", rules, err, tc.suffixes, tc.wantErr)
+		}
 	}
 }
 

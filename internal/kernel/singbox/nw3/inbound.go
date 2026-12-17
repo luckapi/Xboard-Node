@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cedar2025/xboard-node/pkg/proxyframe"
 	"github.com/ohmycggk/nowhere-go/dgram"
 	"github.com/ohmycggk/nowhere-go/morph"
 	"github.com/ohmycggk/nowhere-go/wire"
@@ -56,6 +57,9 @@ type Inbound struct {
 	tlsConfig      *tls.Config
 	options        Options
 	morph          bool
+	cipher         morph.Cipher
+	grade          morph.Grade
+	udpMode        wire.UDPMode
 	users          atomic.Pointer[userTable]
 	updateMu       sync.Mutex
 	all            sync.Map
@@ -94,12 +98,46 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.Morph != nil {
 		h.morph = *options.Morph
 	}
+	if err := h.configureProfile(); err != nil {
+		cancel()
+		return nil, err
+	}
 	h.users.Store(&userTable{byName: make(map[string]*identity)})
 	if err := h.UpdateUsers(options.Users); err != nil {
 		cancel()
 		return nil, err
 	}
 	return h, nil
+}
+
+func (h *Inbound) configureProfile() error {
+	o := h.options
+	switch o.Version {
+	case "", "legacy":
+		h.cipher, h.grade, h.udpMode = morph.CipherChaCha, morph.GradeFull, wire.UDPTarget
+	case "3.6.1":
+		// Preserve explicit v1.0.4 profiles. A version is not required.
+		h.cipher, h.grade, h.udpMode = morph.CipherAES, morph.GradeCore, wire.UDPSocket
+	default:
+		return fmt.Errorf("unsupported NW3 version %q", o.Version)
+	}
+	var err error
+	if o.Cipher != "" {
+		if h.cipher, err = morph.ParseCipher(o.Cipher); err != nil {
+			return err
+		}
+	}
+	if o.Grade != "" {
+		if h.grade, err = morph.ParseGrade(o.Grade); err != nil {
+			return err
+		}
+	}
+	if o.UDPMode != "" {
+		if h.udpMode, err = wire.ParseUDPMode(o.UDPMode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *Inbound) UpdateUsers(users []User) error {
@@ -129,7 +167,11 @@ func (h *Inbound) UpdateUsers(users []User) error {
 				return err
 			}
 			key, _ := credentials.RoleKey(wire.RoleVector)
-			entry = &identity{user: user, key: key, keys: morph.Derive([]byte(user.Key))}
+			keys, err := morph.DeriveWithOptions([]byte(user.Key), h.cipher, h.grade)
+			if err != nil {
+				return err
+			}
+			entry = &identity{user: user, key: key, keys: keys}
 			hash := sha256.Sum256([]byte("xboard-nw3-cid:" + user.Key))
 			copy(entry.cidPrefix[:], hash[:4])
 		}
@@ -199,6 +241,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
+		h.packet = proxyframe.Packets{PacketConn: h.packet}
 		if err := h.startQUIC(); err != nil {
 			return err
 		}
@@ -315,12 +358,13 @@ func (h *Inbound) serveTCP(raw net.Conn) {
 			<-h.admission
 		}
 	}()
-	_ = raw.SetDeadline(time.Now().Add(handshakeTimeout))
-	conn := raw
+	deadline := time.Now().Add(handshakeTimeout)
+	_ = raw.SetDeadline(deadline)
+	ctx, conn := proxyframe.WithStream(h.ctx, raw)
 	var expected *identity
 	if h.morph {
 		var err error
-		conn, expected, err = h.unwrapTCP(raw)
+		conn, expected, err = h.unwrapTCP(conn)
 		if err != nil {
 			return
 		}
@@ -333,6 +377,9 @@ func (h *Inbound) serveTCP(raw net.Conn) {
 	if err != nil {
 		return
 	}
+	if err := morph.ReleaseAuthenticated(conn, deadline); err != nil {
+		return
+	}
 	if !registerSession(user, raw, func() { _ = raw.Close() }) {
 		return
 	}
@@ -340,13 +387,13 @@ func (h *Inbound) serveTCP(raw net.Conn) {
 	<-h.admission
 	held = false
 	_ = secure.SetDeadline(time.Time{})
-	h.handleFlow(h.ctx, user, secure, nil, 0)
+	h.handleFlow(ctx, user, secure, nil, 0)
 }
 
 func (h *Inbound) handleFlow(ctx context.Context, user *identity, conn net.Conn, packets *dgram.Router, streamID uint64) {
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(setupTimeout))
-	kind, target, present, err := wire.ReadFlowRequest(conn)
+	kind, target, present, err := wire.ReadFlowRequestWithMode(conn, h.udpMode)
 	_ = conn.SetReadDeadline(time.Time{})
 	if !present && err == nil {
 		return
@@ -362,7 +409,8 @@ func (h *Inbound) handleFlow(ctx context.Context, user *identity, conn net.Conn,
 		_ = wire.WriteSetupResult(conn, wire.SetupFlowLimit)
 		return
 	}
-	metadata := adapter.InboundContext{Inbound: h.Tag(), InboundType: Type, Protocol: Type, User: user.user.Name, Source: M.SocksaddrFromNet(conn.RemoteAddr()), Destination: M.Socksaddr{Addr: target.Addr, Fqdn: target.Host, Port: target.Port}}
+	ctx, peer := proxyframe.WithPeer(ctx, conn.RemoteAddr())
+	metadata := adapter.InboundContext{Inbound: h.Tag(), InboundType: Type, Protocol: Type, User: user.user.Name, Source: M.SocksaddrFromNet(peer), Destination: M.Socksaddr{Addr: target.Addr, Fqdn: target.Host, Port: target.Port}}
 	ready := newReadyConn(conn)
 	if kind == wire.FlowTCP {
 		h.router.RouteConnectionEx(ctx, ready, metadata, func(err error) { _ = ready.Close() })
@@ -383,6 +431,10 @@ func (h *Inbound) handleFlow(ctx context.Context, user *identity, conn net.Conn,
 		return
 	}
 	defer packet.Close()
+	if h.udpMode == wire.UDPSocket {
+		h.routeSocket(ctx, packet, metadata)
+		return
+	}
 	h.router.RoutePacketConnectionEx(ctx, packet, metadata, func(err error) { _ = packet.Close() })
 	select {
 	case <-ready.done:

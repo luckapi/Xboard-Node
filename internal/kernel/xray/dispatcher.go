@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 
+	"github.com/cedar2025/xboard-node/internal/device"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -66,6 +67,7 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 // intact, so the dispatcher is limited to gate-keeping and safe connection
 // lifecycle bookkeeping.
 type LimitDispatcher struct {
+	gate      *device.Gate
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
@@ -103,13 +105,16 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, isTCP, release, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
 
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		if email != "" && isTCP {
 			d.delConn(email, sourceIP)
 		}
@@ -117,19 +122,22 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 	}
 
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		d.trackLease(link, email, sourceIP, isTCP, release)
 	}
 	return link, nil
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, isTCP, release, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
 	}
 
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		d.trackLease(link, email, sourceIP, isTCP, release)
+		if release != nil {
+			defer link.Writer.(*closeTrackingWriter).finish()
+		}
 	}
 	return d.innerDisp.DispatchLink(ctx, dest, link)
 }
@@ -137,29 +145,46 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 // identifyAndCheck extracts user identity from the session context, enforces
 // device limits, and returns the user's email, source IP, and TCP flag.
 // Returns a non-nil error only when the connection should be rejected.
-func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, err error) {
+func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, release func(), err error) {
 	si := session.InboundFromContext(ctx)
 	if si == nil || si.User == nil || len(si.User.Email) == 0 {
-		return "", "", false, nil
+		return "", "", false, nil, nil
 	}
 	email = si.User.Email
 	sourceIP = si.Source.Address.IP().String()
 	isTCP = dest.Network == net.Network_TCP
 
+	if gate := d.gate; gate != nil {
+		d.mu.RLock()
+		id, limit := d.emailToUID[email], d.deviceLimits[email]
+		d.mu.RUnlock()
+		var allowed bool
+		release, allowed = gate.Acquire(ctx, id, sourceIP, limit)
+		if !allowed {
+			return "", "", false, nil, errors.New("device admission denied")
+		}
+	}
 	if d.checkDeviceLimit(email, sourceIP, isTCP) {
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
-		return "", "", false, errors.New("device limit exceeded for " + email)
+		return "", "", false, nil, errors.New("device limit exceeded for " + email)
 	}
-	return email, sourceIP, isTCP, nil
+	return email, sourceIP, isTCP, release, nil
 }
 
 // trackLink records connection lifecycle without mutating xray-core owned
 // transport primitives. This keeps mux/XUDP compatible while still allowing
 // the dispatcher to release device-limit state when the link closes.
 func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
+	d.trackLease(link, email, sourceIP, isTCP, nil)
+}
+
+func (d *LimitDispatcher) trackLease(link *transport.Link, email, sourceIP string, isTCP bool, release func()) {
 	d.connCount.Add(1)
 
 	onClose := func() {
+		if release != nil {
+			release()
+		}
 		if isTCP {
 			d.delConn(email, sourceIP)
 		}
@@ -275,7 +300,7 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	d.mu.RUnlock()
 
 	// Fast path: no device limit — use lock-free sync.Map.
-	if !hasLimit || limit <= 0 {
+	if d.gate != nil || !hasLimit || limit <= 0 {
 		if isTCP {
 			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
 			ic := v.(*ipCounter)
@@ -392,16 +417,17 @@ type closeTrackingWriter struct {
 	closed  atomic.Bool
 }
 
-func (w *closeTrackingWriter) Close() error {
+func (w *closeTrackingWriter) finish() {
 	if w.closed.CompareAndSwap(false, true) {
 		w.onClose()
 	}
+}
+func (w *closeTrackingWriter) Close() error {
+	w.finish()
 	return common.Close(w.Writer)
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	if w.closed.CompareAndSwap(false, true) {
-		w.onClose()
-	}
+	w.finish()
 	common.Interrupt(w.Writer)
 }

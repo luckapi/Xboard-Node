@@ -16,7 +16,9 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 
+	"github.com/cedar2025/xboard-node/internal/device"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/pkg/proxyframe"
 )
 
 // ipPool caches ipSnapshot maps to reduce allocations.
@@ -123,6 +125,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
+	gate    *device.Gate
 	usersMu sync.RWMutex
 	users   map[int]*userStats  // userID → stats
 	uuidMap map[string]int      // UUID → userID (for lookup in RoutedConnection)
@@ -216,7 +219,7 @@ func (t *ConnTracker) RoutedConnection(
 	_ adapter.Rule, _ adapter.Outbound,
 ) net.Conn {
 	uuid := metadata.User
-	sourceIP := metadata.Source.Addr.String()
+	sourceIP := proxyframe.DeviceIP(ctx, metadata.Source.Addr)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -224,7 +227,19 @@ func (t *ConnTracker) RoutedConnection(
 	t.usersMu.RUnlock()
 
 	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
+	var release func()
+	if gate := t.gate; gate != nil && uuid != "" {
+		var limit int
+		if fn := t.deviceLimitFunc.Load(); fn != nil {
+			limit, _ = (*fn)(uuid)
+		}
+		var allowed bool
+		release, allowed = gate.Acquire(ctx, uid, sourceIP, limit)
+		if !allowed {
+			conn.Close()
+			return conn
+		}
+	} else if dlf := t.deviceLimitFunc.Load(); dlf != nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
@@ -259,6 +274,7 @@ func (t *ConnTracker) RoutedConnection(
 		userID:   uid,
 		connID:   connID,
 		sourceIP: sourceIP,
+		release:  release,
 		limiter:  lim,
 		ctx:      ctx,
 	}
@@ -274,7 +290,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	_ adapter.Rule, _ adapter.Outbound,
 ) N.PacketConn {
 	uuid := metadata.User
-	sourceIP := metadata.Source.Addr.String()
+	sourceIP := proxyframe.DeviceIP(ctx, metadata.Source.Addr)
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
@@ -282,7 +298,19 @@ func (t *ConnTracker) RoutedPacketConnection(
 	t.usersMu.RUnlock()
 
 	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
+	var release func()
+	if gate := t.gate; gate != nil && uuid != "" {
+		var limit int
+		if fn := t.deviceLimitFunc.Load(); fn != nil {
+			limit, _ = (*fn)(uuid)
+		}
+		var allowed bool
+		release, allowed = gate.Acquire(ctx, uid, sourceIP, limit)
+		if !allowed {
+			conn.Close()
+			return conn
+		}
+	} else if dlf := t.deviceLimitFunc.Load(); dlf != nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
@@ -311,6 +339,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		userID:     uid,
 		connID:     connID,
 		sourceIP:   sourceIP,
+		release:    release,
 		limiter:    lim,
 		ctx:        ctx,
 	}
@@ -570,6 +599,7 @@ type trackedConn struct {
 	userID   int        // user ID for device tracking
 	connID   string
 	sourceIP string
+	release  func()
 	limiter  *rate.Limiter
 	ctx      context.Context
 	closed   atomic.Bool
@@ -639,6 +669,9 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		if c.release != nil {
+			c.release()
+		}
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
@@ -699,6 +732,7 @@ type trackedPacketConn struct {
 	userID   int
 	connID   string
 	sourceIP string
+	release  func()
 	limiter  *rate.Limiter
 	ctx      context.Context
 	closed   atomic.Bool
@@ -762,6 +796,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		if c.release != nil {
+			c.release()
+		}
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}

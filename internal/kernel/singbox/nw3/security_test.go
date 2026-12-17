@@ -9,16 +9,47 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/ohmycggk/nowhere-go/morph"
+	"github.com/ohmycggk/nowhere-go/wire"
 )
 
-func testIdentities() *Inbound {
+func TestNW3Profiles(t *testing.T) {
+	for _, tc := range []struct {
+		o Options
+		c morph.Cipher
+		g morph.Grade
+		u wire.UDPMode
+	}{
+		{Options{UDPMode: "socket", Cipher: "aes", Grade: "core"}, morph.CipherAES, morph.GradeCore, wire.UDPSocket},
+		{Options{}, morph.CipherChaCha, morph.GradeFull, wire.UDPTarget},
+		{Options{Version: "3.6.1"}, morph.CipherAES, morph.GradeCore, wire.UDPSocket},
+		{Options{Version: "3.6.1", Cipher: "chacha", Grade: "full", UDPMode: "target"}, morph.CipherChaCha, morph.GradeFull, wire.UDPTarget},
+	} {
+		h := Inbound{options: tc.o}
+		if err := h.configureProfile(); err != nil || h.cipher != tc.c || h.grade != tc.g || h.udpMode != tc.u {
+			t.Fatalf("profile %+v: %v/%v/%v: %v", tc.o, h.cipher, h.grade, h.udpMode, err)
+		}
+	}
+	for _, o := range []Options{{Version: "unknown"}, {UDPMode: "invalid"}, {Version: "3.6.1", Cipher: "unknown"}, {Version: "3.6.1", Grade: "unknown"}, {Version: "3.6.1", UDPMode: "unknown"}} {
+		if (&Inbound{options: o}).configureProfile() == nil {
+			t.Fatalf("accepted %+v", o)
+		}
+	}
+}
+
+func testIdentities(t *testing.T) *Inbound {
+	t.Helper()
 	h := &Inbound{connections: make(chan struct{}, 1024), admission: make(chan struct{}, 256)}
+	if err := h.configureProfile(); err != nil {
+		t.Fatal(err)
+	}
 	h.users.Store(&userTable{byName: make(map[string]*identity)})
 	return h
 }
 
 func TestUserUpdateIsAtomicAndRevokesSessions(t *testing.T) {
-	h := testIdentities()
+	h := testIdentities(t)
 	users := []User{{Name: "a", Key: "0123456789abcdef0123456789abcdef"}, {Name: "b", Key: "1123456789abcdef0123456789abcdef"}}
 	if err := h.UpdateUsers(users); err != nil {
 		t.Fatal(err)
@@ -55,7 +86,7 @@ func TestUserUpdateIsAtomicAndRevokesSessions(t *testing.T) {
 }
 
 func TestConnectionAndAuthenticationAdmissionAreBounded(t *testing.T) {
-	h := testIdentities()
+	h := testIdentities(t)
 	for i := 0; i < 1024; i++ {
 		if !h.takeAuth() {
 			t.Fatal("premature connection limit")
@@ -119,7 +150,7 @@ func TestMorphPartialWriteAdvancesOnlyWrittenBytes(t *testing.T) {
 }
 
 func TestMorphKeySelectionWithThousandsOfUsers(t *testing.T) {
-	h := testIdentities()
+	h := testIdentities(t)
 	users := make([]User, 2233)
 	for i := range users {
 		users[i] = User{Name: fmt.Sprint(i), Key: fmt.Sprintf("%032x", i+1)}
@@ -142,7 +173,7 @@ func TestMorphKeySelectionWithThousandsOfUsers(t *testing.T) {
 }
 
 func TestMorphKeySelectionAcrossTLSRecords(t *testing.T) {
-	h := testIdentities()
+	h := testIdentities(t)
 	if err := h.UpdateUsers([]User{{Name: "user", Key: "0123456789abcdef0123456789abcdef"}}); err != nil {
 		t.Fatal(err)
 	}

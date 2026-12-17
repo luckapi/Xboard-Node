@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"testing"
 	"time"
 
 	api "github.com/SUDOKU-ASCII/sudoku/apis"
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/device"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox/sudoku"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/redis/go-redis/v9"
 )
 
 var sudokuUsers = []model.UserSpec{{ID: 1, UUID: "aaaaaaaa-1111-2222-3333-444444444444"}, {ID: 2, UUID: "bbbbbbbb-1111-2222-3333-444444444444"}}
@@ -58,6 +61,11 @@ func sudokuEcho(t *testing.T, network string) string {
 
 func sudokuServer(t *testing.T, settings map[string]any) (*SingBox, string, *model.NodeSpec) {
 	t.Helper()
+	return sudokuServerWithKernel(t, settings, config.KernelConfig{})
+}
+
+func sudokuServerWithKernel(t *testing.T, settings map[string]any, cfg config.KernelConfig) (*SingBox, string, *model.NodeSpec) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -65,12 +73,110 @@ func sudokuServer(t *testing.T, settings map[string]any) (*SingBox, string, *mod
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	node := &model.NodeSpec{Protocol: "sudoku", ServerPort: port, Network: "tcp", NetworkSettings: settings, CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{IPCIDRs: []string{"127.0.0.1/32"}}, Action: model.RouteAction{Type: "direct"}}}}
-	s := New(config.KernelConfig{LogLevel: "error", ConfigDir: t.TempDir()})
+	cfg.LogLevel = "error"
+	cfg.ConfigDir = t.TempDir()
+	s := New(cfg)
 	if err := s.Start(node, sudokuUsers, kernel.TLSCert{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Stop() })
 	return s, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), node
+}
+
+func TestSudokuDefaultMixedProxyTCP(t *testing.T) {
+	testMixedProxy(t, config.KernelConfig{})
+}
+
+func TestSudokuMixedProxyTCP(t *testing.T) {
+	testMixedProxy(t, config.KernelConfig{SudokuTrustedProxies: []string{"127.0.0.1"}})
+}
+
+func TestSudokuObserveMixedProxyTCP(t *testing.T) {
+	testMixedProxy(t, config.KernelConfig{SudokuProxyObserve: true})
+}
+
+func TestSudokuProxySharedDevices(t *testing.T) {
+	url := os.Getenv("VXXPN_TEST_REDIS_URL")
+	if url == "" {
+		t.Skip("requires dedicated test Redis")
+	}
+	opts, err := redis.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := redis.NewClient(opts)
+	defer db.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const key = "vxxpn:devices:1"
+	if db.Exists(ctx, key).Val() != 0 {
+		t.Fatal("test key not empty")
+	}
+	defer db.Del(ctx, key)
+	gate, err := device.New(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go gate.Run(ctx)
+	testMixedProxy(t, config.KernelConfig{DeviceGate: gate})
+	if got := db.ZCard(ctx, key).Val(); got != 3 {
+		t.Fatalf("expected three distinct device addresses, got %d", got)
+	}
+}
+
+func testMixedProxy(t *testing.T, cfg config.KernelConfig) {
+	server, address, _ := sudokuServerWithKernel(t, nil, cfg)
+	target := sudokuEcho(t, "tcp")
+	credential, key, err := sudoku.ClientCredential(sudokuUsers[0].UUID, sudoku.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ ip, header string }{
+		{"127.0.0.1", ""},
+		{"192.0.2.11", "PROXY TCP4 192.0.2.11 127.0.0.1 12345 443\r\n"},
+		{"192.0.2.12", "\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c\xc0\x00\x02\x0c\x7f\x00\x00\x01\x30\x39\x01\xbb"},
+	} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer client.Close()
+			up, err := net.DialTimeout("tcp", address, time.Second)
+			if err != nil {
+				return
+			}
+			defer up.Close()
+			if _, err = io.WriteString(up, tc.header); err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(up, client); _ = up.Close() }()
+			_, _ = io.Copy(client, up)
+		}()
+		dialer := credential.Dialer(ln.Addr().String(), key)
+		conn, err := dialer.Dial(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		sudokuRoundTrip(t, conn, []byte("mixed"))
+		_, ips, _, err := server.GetUserTraffic(context.Background())
+		if cfg.SudokuProxyObserve && !cfg.SudokuRelayDeviceIP {
+			if err != nil || len(ips[1]) != 1 || !(ips[1]["127.0.0.1"] || ips[1]["::ffff:127.0.0.1"]) {
+				t.Fatalf("unexpected reported source %v: %v", ips, err)
+			}
+			continue
+		}
+		if err != nil || !ips[1][tc.ip] {
+			t.Fatalf("missing %s in %v: %v", tc.ip, ips, err)
+		}
+	}
 }
 
 func sudokuRoundTrip(t *testing.T, conn net.Conn, payload []byte) {

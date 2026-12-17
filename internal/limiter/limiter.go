@@ -29,33 +29,35 @@ func New() *Limiter {
 // UpdateUsers refreshes the user limit configuration and returns
 // the IDs of users that were present before but are now removed.
 func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
+	// Maps are immutable after publication, so readers can retain a snapshot.
 	newUsers := make(map[int]model.UserSpec, len(users))
 	for _, u := range users {
 		newUsers[u.ID] = u
 	}
 
-	// Find removed users
-	var removed []int
-	for id := range l.users {
-		if _, ok := newUsers[id]; !ok {
-			removed = append(removed, id)
+	limited := 0
+	for _, u := range newUsers {
+		if u.DeviceLimit > 0 {
+			limited++
 		}
 	}
-
-	l.users = newUsers
-
-	// Rebuild UUID→device-limit index for O(1) lookups.
-	idx := make(map[string]int, len(newUsers))
+	idx := make(map[string]int, limited)
 	for _, u := range newUsers {
 		if u.DeviceLimit > 0 {
 			idx[u.UUID] = u.DeviceLimit
 		}
 	}
-	l.uuidDeviceLimit = idx
+	l.mu.Lock()
+	old := l.users
+	l.users, l.uuidDeviceLimit = newUsers, idx
+	l.mu.Unlock()
 
+	var removed []int
+	for id := range old {
+		if _, ok := newUsers[id]; !ok {
+			removed = append(removed, id)
+		}
+	}
 	return removed
 }
 

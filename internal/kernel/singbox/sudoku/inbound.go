@@ -12,6 +12,8 @@ import (
 	"time"
 
 	api "github.com/SUDOKU-ASCII/sudoku/apis"
+	"github.com/cedar2025/xboard-node/pkg/proxyframe"
+	proxyproto "github.com/pires/go-proxyproto"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/log"
@@ -35,19 +37,21 @@ type userTable struct {
 
 type Inbound struct {
 	inbound.Adapter
-	ctx       context.Context
-	cancel    context.CancelFunc
-	router    adapter.Router
-	logger    log.ContextLogger
-	options   Options
-	mu        sync.Mutex
-	users     *userTable
-	listener  net.Listener
-	closed    bool
-	all       map[net.Conn]*identity
-	wg        sync.WaitGroup
-	authSlots chan struct{}
-	flowSlots chan struct{}
+	observations   proxyObservations
+	ctx            context.Context
+	cancel         context.CancelFunc
+	router         adapter.Router
+	logger         log.ContextLogger
+	options        Options
+	trustedProxies map[netip.Addr]bool
+	mu             sync.Mutex
+	users          *userTable
+	listener       net.Listener
+	closed         bool
+	all            map[net.Conn]*identity
+	wg             sync.WaitGroup
+	authSlots      chan struct{}
+	flowSlots      chan struct{}
 }
 
 func RegisterInbound(registry *inbound.Registry) {
@@ -65,8 +69,17 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if _, err := api.NewCredential(api.Config{Key: "validation", ASCII: options.ASCII, PaddingMin: options.PaddingMin, PaddingMax: options.PaddingMax, CustomTables: options.CustomTables}, options.AEAD); err != nil {
 		return nil, err
 	}
+	trusted := make(map[netip.Addr]bool, len(options.TrustedProxies))
+	for _, value := range options.TrustedProxies {
+		ip, err := netip.ParseAddr(value)
+		if err != nil || ip.Zone() != "" || ip.Unmap().IsUnspecified() || ip.Unmap().IsMulticast() {
+			return nil, fmt.Errorf("invalid Sudoku trusted proxy IP %q", value)
+		}
+		trusted[ip.Unmap()] = true
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	h := &Inbound{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, cancel: cancel, router: router, logger: logger, options: options, all: make(map[net.Conn]*identity), authSlots: make(chan struct{}, 32), flowSlots: make(chan struct{}, 4096)}
+	h.trustedProxies = trusted
 	h.users = &userTable{byName: make(map[string]*identity)}
 	if err := h.UpdateUsers(options.Users); err != nil {
 		cancel()
@@ -152,6 +165,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return err
 	}
 	h.listener = ln
+	if h.options.ProxyObserve {
+		h.wg.Add(1)
+		go h.logProxyObservations()
+	}
 	scope.Add(h.Close)
 	h.wg.Add(1)
 	go h.accept(ln)
@@ -203,12 +220,33 @@ func (h *Inbound) accept(ln net.Listener) {
 	}
 }
 
+// Explicit trust/observation settings retain their legacy behavior.
+func (h *Inbound) transport(raw net.Conn) net.Conn {
+	if !h.options.ProxyObserve && len(h.trustedProxies) == 0 {
+		return proxyframe.Stream(raw)
+	}
+	peer, ok := raw.RemoteAddr().(*net.TCPAddr)
+	if !ok || (!h.options.ProxyObserve && !h.trustedProxies[peer.AddrPort().Addr().Unmap()]) {
+		return raw
+	}
+	return proxyproto.NewConn(raw, proxyproto.WithPolicy(proxyproto.USE),
+		proxyproto.SetReadHeaderTimeout(0),
+		proxyproto.ValidateHeader(func(header *proxyproto.Header) error {
+			src, _, ok := header.TCPAddrs()
+			if !ok || src == nil || src.IP.IsUnspecified() || src.IP.IsMulticast() {
+				return fmt.Errorf("invalid Sudoku PROXY TCP source")
+			}
+			return nil
+		}))
+}
+
 func (h *Inbound) serve(raw net.Conn, table *userTable) {
 	defer h.wg.Done()
 	defer raw.Close()
 	defer func() { h.mu.Lock(); delete(h.all, raw); h.mu.Unlock() }()
 	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
-	conn, credential, hash, err := table.acceptor.Accept(raw)
+	transport := h.transport(raw)
+	conn, credential, hash, err := table.acceptor.Accept(transport)
 	<-h.authSlots
 	if err != nil {
 		h.logger.DebugContext(h.ctx, "Sudoku handshake rejected from ", raw.RemoteAddr(), ": ", err)
@@ -239,7 +277,19 @@ func (h *Inbound) serve(raw net.Conn, table *userTable) {
 	_ = raw.SetDeadline(time.Time{})
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
-	metadata := adapter.InboundContext{Inbound: h.Tag(), InboundType: Type, User: entry.user.Name, Source: M.SocksaddrFromNet(raw.RemoteAddr())}
+	source := transport.RemoteAddr()
+	ctx, source = proxyframe.WithPeer(ctx, source)
+	if h.options.ProxyObserve {
+		h.observations.record(raw, transport)
+		if h.options.RelayDeviceIP {
+			ctx = proxyframe.WithIP(ctx, M.SocksaddrFromNet(source).Addr)
+		}
+		source = raw.RemoteAddr()
+	}
+	metadata := adapter.InboundContext{Inbound: h.Tag(), InboundType: Type, User: entry.user.Name, Source: M.SocksaddrFromNet(source)}
+	if len(h.trustedProxies) > 0 {
+		metadata.Source.Addr = metadata.Source.Addr.Unmap()
+	}
 	switch message.Type {
 	case api.OpenTCP:
 		target, err := api.DecodeTarget(message.Payload)

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
 	xrayCore "github.com/xtls/xray-core/core"
@@ -56,6 +58,34 @@ func mustRegisterCounter(t *testing.T, mgr xraystats.Manager, name string) xrays
 
 func counterName(userID int, direction string) string {
 	return fmt.Sprintf("user>>>%s>>>traffic>>>%s", userEmail(userID), direction)
+}
+
+func TestXrayReloadKeepsTrafficCountersMonotonic(t *testing.T) {
+	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-4111-8111-111111111111"}}
+	x, oldStats := newStatsBackedXray(t, users, nil)
+	oldTraffic := mustRegisterCounter(t, oldStats, counterName(1, "uplink"))
+	oldTraffic.Add(100)
+	before, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil || before[1][0] != 100 {
+		t.Fatalf("expected 100 bytes before reload, got %v: %v", before, err)
+	}
+	oldTraffic.Add(20)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	if err := x.Reload(&model.NodeSpec{Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: port}, users, kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(x.Stop)
+	newStats := x.instance.GetFeature(xraystats.ManagerType()).(xraystats.Manager)
+	mustRegisterCounter(t, newStats, counterName(1, "uplink")).Add(100)
+	after, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil || after[1][0] != 220 {
+		t.Fatalf("expected 220 cumulative bytes after reload, got %v: %v", after, err)
+	}
 }
 
 func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, xraystats.Manager) {

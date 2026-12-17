@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -111,7 +112,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 
 // loadPersistedPEM loads previously persisted cert material from cert_dir.
 // Returns true if valid material was loaded.
-func (m *Manager) loadPersistedPEM() bool {
+func (m *Manager) loadPersistedPEM(accept func([]byte) bool) bool {
 	dir := m.cfg.CertDir
 	if dir == "" {
 		return false
@@ -126,6 +127,9 @@ func (m *Manager) loadPersistedPEM() bool {
 	}
 	if err := validateKeyPair(certPEM, keyPEM); err != nil {
 		nlog.Core().Warn("cert: persisted cert invalid, will regenerate", "error", err)
+		return false
+	}
+	if accept != nil && !accept(certPEM) {
 		return false
 	}
 	// Store in memory only (don't re-persist what we just read).
@@ -314,14 +318,25 @@ func (m *Manager) startFile() error {
 // ─── Mode: self ────────────────────────────────────────────────────────────
 
 func (m *Manager) startSelfSigned() error {
-	// Reuse persisted self-signed cert if available and valid.
-	if m.loadPersistedPEM() {
-		return nil
-	}
-
 	domain := m.cfg.Domain
 	if domain == "" {
 		domain = "localhost"
+	}
+	// A previous mode or domain can have left a different valid key pair on disk.
+	if m.loadPersistedPEM(func(certPEM []byte) bool {
+		block, rest := pem.Decode(certPEM)
+		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+			return false
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || cert.VerifyHostname(domain) != nil || !bytes.Equal(cert.RawIssuer, cert.RawSubject) {
+			return false
+		}
+		now := time.Now()
+		return !now.Before(cert.NotBefore) && now.Before(cert.NotAfter) &&
+			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+	}) {
+		return nil
 	}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -373,7 +388,7 @@ func (m *Manager) startSelfSigned() error {
 func (m *Manager) startContent() error {
 	if m.cfg.CertContent == "" || m.cfg.KeyContent == "" {
 		// No fresh content from panel — try previously persisted material.
-		if m.loadPersistedPEM() {
+		if m.loadPersistedPEM(nil) {
 			return nil
 		}
 		return fmt.Errorf("cert_mode 'content' requires both cert_content and key_content")

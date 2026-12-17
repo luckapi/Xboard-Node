@@ -1,11 +1,43 @@
 package limiter
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 )
+
+func TestConcurrentUserRefresh(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+	var wg sync.WaitGroup
+	for _, uuid := range []string{"first", "second"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5000 {
+				st.GetLimiter(uuid)
+				l.GetDeviceLimitByUUID(uuid)
+			}
+		}()
+	}
+	for i := range 500 {
+		uuid := "first"
+		if i%2 == 1 {
+			uuid = "second"
+		}
+		l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: uuid, SpeedLimit: 1 + i%3, DeviceLimit: 2}})
+		st.UpdateBuckets()
+	}
+	wg.Wait()
+	if st.GetLimiter("first") != nil || st.GetLimiter("second") == nil {
+		t.Fatal("unexpected final speed limit mapping")
+	}
+	if _, ok := l.GetDeviceLimitByUUID("first"); ok {
+		t.Fatal("stale device limit")
+	}
+}
 
 func TestSpeedTracker_UpdateBuckets(t *testing.T) {
 	l := New()

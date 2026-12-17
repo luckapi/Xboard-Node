@@ -49,6 +49,29 @@ func generateSelfSignedPair(t *testing.T, domain string) (certPEM, keyPEM []byte
 	return
 }
 
+func TestSelfSignedChangesDomainButReusesMatchingCertificate(t *testing.T) {
+	cfg := config.CertConfig{CertMode: "self", Domain: "old.example.test", CertDir: t.TempDir()}
+	ctx := context.Background()
+	manager := NewManager(cfg)
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := manager.Reconfigure(ctx, cfg)
+	if err != nil || changed {
+		t.Fatalf("matching certificate was not reused: changed=%v, err=%v", changed, err)
+	}
+	cfg.Domain = "new.example.test"
+	changed, err = manager.Reconfigure(ctx, cfg)
+	if err != nil || !changed {
+		t.Fatalf("certificate was not replaced: changed=%v, err=%v", changed, err)
+	}
+	block, _ := pem.Decode(manager.TLSCert().CertPEM)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || leaf.VerifyHostname(cfg.Domain) != nil || leaf.VerifyHostname("old.example.test") == nil {
+		t.Fatalf("unexpected certificate for changed domain: %v, err=%v", leaf, err)
+	}
+}
+
 // TestLoadPEMFromStorage_RestartScenario simulates the warm-restart bug fix:
 // certmagic.ObtainCertSync returns nil without firing cert_obtained when a
 // valid cert already exists in storage. The manager must still populate its

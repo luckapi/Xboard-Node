@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ohmycggk/nowhere-go/dgram"
+	"github.com/ohmycggk/nowhere-go/morph"
 	"github.com/ohmycggk/nowhere-go/qio"
 	"github.com/ohmycggk/nowhere-go/wire"
 	quic "github.com/sagernet/quic-go"
@@ -255,7 +256,7 @@ func (p *userEndpoint) ReadFrom(data []byte) (int, net.Addr, error) {
 	}
 }
 func (p *userEndpoint) WriteTo(data []byte, addr net.Addr) (int, error) {
-	encoded, err := maskDatagram(data, &p.user.keys.UDPS2C)
+	encoded, err := maskDatagram(data, &p.user.keys.UDPS2C, p.host.cipher == morph.CipherAES, p.host.grade == morph.GradeCore)
 	if err != nil {
 		return 0, err
 	}
@@ -343,7 +344,8 @@ func (h *Inbound) dispatchMaskedUDP() {
 func (h *Inbound) deliverMasked(data []byte, addr net.Addr, user *identity) bool {
 	var header [64]byte
 	size := min(len(data)-12, len(header))
-	if xorAt(header[:size], data[12:12+size], &user.keys.UDPC2S, data[:12], 0) != nil || !packetMatchesUser(header[:size], user.cidPrefix) {
+	useAES, core := h.cipher == morph.CipherAES, h.grade == morph.GradeCore
+	if packetXOR(header[:size], data[12:12+size], &user.keys.UDPC2S, data[:12], 0, useAES) != nil || !packetMatchesUser(header[:size], user.cidPrefix) {
 		return false
 	}
 	endpoint, err := h.endpoint(user)
@@ -351,7 +353,7 @@ func (h *Inbound) deliverMasked(data []byte, addr net.Addr, user *identity) bool
 		return false
 	}
 	payload := make([]byte, len(data)-12)
-	if xorAt(payload, data[12:], &user.keys.UDPC2S, data[:12], 0) != nil {
+	if transformPacket(payload, data[12:], &user.keys.UDPC2S, data[:12], useAES, core, true) != nil {
 		return false
 	}
 	select {

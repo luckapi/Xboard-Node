@@ -4,7 +4,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/cedar2025/xboard-node/internal/model"
 	"golang.org/x/time/rate"
 )
 
@@ -40,60 +39,52 @@ func NewSpeedTracker(l *Limiter) *SpeedTracker {
 
 // SetLogCallback sets the logging callback.
 func (t *SpeedTracker) SetLogCallback(f SpeedTrackerLogCallback) {
+	t.mu.Lock()
 	t.logFunc = f
+	t.mu.Unlock()
 }
 
 // UpdateBuckets updates the UUID→userID mapping and syncs existing limiters.
 func (t *SpeedTracker) UpdateBuckets() {
-	currentUsers := make([]model.UserSpec, 0, 32)
+	t.mu.Lock()
 	t.limiter.mu.RLock()
-	for _, u := range t.limiter.users {
-		currentUsers = append(currentUsers, u)
-	}
+	current := t.limiter.users
 	t.limiter.mu.RUnlock()
 
-	func() {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-
-		newUUIDMap := make(map[string]int, len(currentUsers))
-		activeIDs := make(map[int]struct{}, len(currentUsers))
-
-		for _, user := range currentUsers {
-			activeIDs[user.ID] = struct{}{}
-			if user.UUID != "" {
-				newUUIDMap[user.UUID] = user.ID
-			}
-
-			// Update existing limiter if speed changed
-			if lim, ok := t.buckets[user.ID]; ok {
-				if user.SpeedLimit > 0 {
-					bytesPerSec := int(user.SpeedLimit) * 1_000_000 / 8
-					burst := bytesPerSec
-					if burst < 64*1024 {
-						burst = 64 * 1024
-					}
-					lim.SetLimit(rate.Limit(bytesPerSec))
-					lim.SetBurst(burst)
-				} else {
-					delete(t.buckets, user.ID)
-				}
+	limited := 0
+	for _, u := range current {
+		if u.SpeedLimit > 0 && u.UUID != "" {
+			limited++
+		}
+	}
+	index := make(map[string]int, limited)
+	if limited > 0 {
+		for id, u := range current {
+			if u.SpeedLimit > 0 && u.UUID != "" {
+				index[u.UUID] = id
 			}
 		}
-
-		// Clean up buckets for removed users
-		for id := range t.buckets {
-			if _, ok := activeIDs[id]; !ok {
-				delete(t.buckets, id)
-			}
+	}
+	for id, lim := range t.buckets {
+		u, ok := current[id]
+		if !ok || u.SpeedLimit <= 0 || u.UUID == "" {
+			delete(t.buckets, id)
+			continue
 		}
-
-		t.uuidMap = newUUIDMap
-		t.hasLimits.Store(len(t.buckets) > 0)
-	}()
-
-	if t.logFunc != nil {
-		t.logFunc("buckets updated")
+		bytesPerSec := u.SpeedLimit * 1_000_000 / 8
+		if lim.Limit() != rate.Limit(bytesPerSec) {
+			lim.SetLimit(rate.Limit(bytesPerSec))
+		}
+		if burst := max(bytesPerSec, 64*1024); lim.Burst() != burst {
+			lim.SetBurst(burst)
+		}
+	}
+	t.uuidMap = index
+	t.hasLimits.Store(len(t.buckets) > 0)
+	logFunc := t.logFunc
+	t.mu.Unlock()
+	if logFunc != nil {
+		logFunc("buckets updated")
 	}
 }
 
@@ -113,37 +104,26 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 	}
 	t.mu.RUnlock()
 
-	// Get user info from limiter
-	t.limiter.mu.RLock()
-	u, userExists := t.limiter.users[uid]
-	t.limiter.mu.RUnlock()
-
-	if !userExists || u.SpeedLimit <= 0 {
+	// A refresh may have replaced the UUID mapping while upgrading the lock.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	uid, exists = t.uuidMap[user]
+	if !exists {
 		return nil
 	}
-
-	// Create limiter on-demand
-	bytesPerSec := int(u.SpeedLimit) * 1_000_000 / 8
-	burst := bytesPerSec
-	if burst < 64*1024 {
-		burst = 64 * 1024
-	}
-	if cap4s := bytesPerSec * 4; cap4s > 64*1024 && burst > cap4s {
-		burst = cap4s
-	}
-
-	lim := rate.NewLimiter(rate.Limit(bytesPerSec), burst)
-
-	t.mu.Lock()
-	// Double-check after acquiring write lock
 	if existing, ok := t.buckets[uid]; ok {
-		t.mu.Unlock()
 		return existing
 	}
+	t.limiter.mu.RLock()
+	u := t.limiter.users[uid]
+	t.limiter.mu.RUnlock()
+	if u.UUID != user || u.SpeedLimit <= 0 {
+		return nil
+	}
+	bytesPerSec := u.SpeedLimit * 1_000_000 / 8
+	lim := rate.NewLimiter(rate.Limit(bytesPerSec), max(bytesPerSec, 64*1024))
 	t.buckets[uid] = lim
 	t.hasLimits.Store(true)
-	t.mu.Unlock()
-
 	return lim
 }
 

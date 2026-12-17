@@ -22,6 +22,40 @@ native TCP with HTTPMask disabled. This server does not open a public UDP port;
 clients may still forward UDP traffic through UoT. Sudoku's native AEAD provides
 encryption; an Xboard TLS certificate is not required for this inbound.
 
+## Optional PROXY protocol on the TCP listener
+
+For diagnostics with changing relay addresses on a single node, set
+`kernel.sudoku_proxy_observe: true`. This accepts optional TCP v1/v2 headers
+from any peer but retains the socket source for reporting and limits.
+Each minute the log counts authenticated sessions by header type and how
+many claimed addresses differ from the peer. No addresses are logged by
+this counter. A difference does not establish identity. Observation takes
+precedence over the trust list. Disable relay sending before disabling
+observation if the relay isn't trusted.
+
+### Trusted mode (observation off)
+
+In the local node YAML, list only dedicated relay egress IPs that supply
+verified source addresses. Example using documentation addresses:
+
+```yaml
+kernel:
+  sudoku_trusted_proxies:
+    - "192.0.2.10"
+    - "2001:db8::10"
+```
+
+Omitted or empty means disabled. In multi-node mode, an explicit list under
+`nodes[].kernel` replaces the global list; use `[]` to disable it for a node.
+Use exact IPs, not hostnames or networks. Only listed peers may supply a TCP
+PROXY v1 or v2 header before the Sudoku handshake. Plain connections use
+the socket peer address. Mux and UoT share this TCP transport.
+
+Leave plain forwarders off the list. Do not trust a shared egress IP that
+also forwards arbitrary client bytes without inserting its own header; a
+client could otherwise supply a false source. Separate those relay exits
+before enabling trust. Test on a separate listener before changing live relays.
+
 ## Local Configuration
 
 ```yaml

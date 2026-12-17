@@ -504,3 +504,16 @@ index 0000000..a5ecf30
 +		t.Fatal("expected shared limiter to be preserved")
 +	}
 +}
+diff --git a/transport/internet/system_listener.go b/transport/internet/system_listener.go
+--- a/transport/internet/system_listener.go
++++ b/transport/internet/system_listener.go
+@@ -12,1 +12,2 @@
+-	"github.com/pires/go-proxyproto"
++	"github.com/cedar2025/xboard-node/pkg/proxyframe"
++	"github.com/pires/go-proxyproto"
+@@ -170,1 +171,4 @@
+-	if err == nil && sockopt != nil && sockopt.AcceptProxyProtocol {
++	if err == nil && network == "tcp" && (sockopt == nil || !sockopt.AcceptProxyProtocol) {
++		l = proxyframe.OptionalTCP(l)
++	}
++	if err == nil && sockopt != nil && sockopt.AcceptProxyProtocol {

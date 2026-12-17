@@ -28,6 +28,7 @@ const (
 	defaultCredentialsPath = "/etc/xboard-node/credentials.env"
 	defaultBinaryPath      = "/usr/local/bin/xboard-node"
 	defaultCLIPath         = "/usr/local/bin/xbctl"
+	defaultCLIAliasPath    = "/usr/local/bin/vxx"
 	serviceName            = "xboard-node.service"
 	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
 	openRCServiceName      = "xboard-node"
@@ -78,10 +79,11 @@ type fileInstance struct {
 }
 
 type filePanelConfig struct {
-	URL      string `yaml:"url"`
-	TokenEnv string `yaml:"token_env,omitempty"`
-	NodeID   int    `yaml:"node_id,omitempty"`
-	NodeType string `yaml:"node_type,omitempty"`
+	BearerToken bool   `yaml:"bearer_token,omitempty"`
+	URL         string `yaml:"url"`
+	TokenEnv    string `yaml:"token_env,omitempty"`
+	NodeID      int    `yaml:"node_id,omitempty"`
+	NodeType    string `yaml:"node_type,omitempty"`
 }
 
 type fileMachineConfig struct {
@@ -147,9 +149,24 @@ func loadInstallMeta(path string) (*installMeta, error) {
 	return meta, nil
 }
 
+func cliName(executable string) string {
+	name := filepath.Base(executable)
+	if name == "vxx" {
+		return name
+	}
+	if name == "xbnode" || strings.HasPrefix(name, "xbnode-") {
+		return "xbnode"
+	}
+	return "xbctl"
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		message := err.Error()
+		if usage, ok := strings.CutPrefix(message, "usage: xbctl "); ok {
+			message = "usage: " + cliName(os.Args[0]) + " " + usage
+		}
+		fmt.Fprintln(os.Stderr, message)
 		os.Exit(1)
 	}
 }
@@ -189,10 +206,17 @@ func run(args []string) error {
 	case "uninstall":
 		return runUninstall(args[1:])
 	case "version", "-v", "--version":
-		fmt.Printf("xbctl %s (built %s)\n", version, buildTime)
+		fmt.Printf("%s %s (built %s)\n", cliName(os.Args[0]), version, buildTime)
 		return nil
 	case "config":
 		return runConfig(args[1:])
+	case "ip", "dns":
+		return runNetwork(args[0], args[1:], os.Stdout)
+	case "sudoku-key":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: xbctl sudoku-key (read UUID from stdin)")
+		}
+		return writeSudokuKey(os.Stdin, os.Stdout)
 	case "help", "-h", "--help":
 		printUsage()
 		return nil
@@ -202,7 +226,7 @@ func run(args []string) error {
 }
 
 func printUsage() {
-	fmt.Println(`xbctl commands:
+	const usage = `xbctl commands:
   xbctl help
   xbctl status
   xbctl list [--output text|json]
@@ -210,6 +234,8 @@ func printUsage() {
   xbctl instance get <id> [--output text|json]
   xbctl config init --mode node|machine --panel-url URL --token TOKEN [flags]
   xbctl config health-port [--config PATH]
+  xbctl ip [auto|v4|v6] [--id INSTANCE]
+  xbctl dns [system|IP ...] [--id INSTANCE]
   xbctl service status|start|stop|restart|enable|disable|logs
   xbctl health
   xbctl bind add-node --panel-url URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
@@ -220,6 +246,7 @@ func printUsage() {
   xbctl upgrade [--version VERSION]
   xbctl uninstall [--purge] [--yes]
   xbctl version
+  xbctl sudoku-key                 (read secret user UUID from stdin)
 
 shortcuts:
   xbctl start|stop|restart        = xbctl service start|stop|restart
@@ -227,7 +254,8 @@ shortcuts:
   xbctl bind-node ...             = xbctl bind add-node ...
   xbctl bind-machine ...          = xbctl bind add-machine ...
   xbctl unbind-node ...           = xbctl bind remove-node ...
-  xbctl unbind-machine ...        = xbctl bind remove-machine ...`)
+  xbctl unbind-machine ...        = xbctl bind remove-machine ...`
+	fmt.Println(strings.ReplaceAll(usage, "xbctl", cliName(os.Args[0])))
 }
 
 func runStatus() error {
@@ -581,6 +609,10 @@ func runUpgrade(args []string) error {
 	os.Remove(backupBinary)
 	os.Remove(backupCLI)
 
+	if err := ensureCLIAlias(defaultCLIAliasPath, defaultCLIPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: vxx alias not installed: %v\n", err)
+	}
+
 	// Update install-meta.json
 	newVer := "unknown"
 	if out, err := exec.Command(defaultBinaryPath, "-v").CombinedOutput(); err == nil {
@@ -637,8 +669,10 @@ func runUninstall(args []string) error {
 		serviceManagerReload()
 	}
 
-	// Remove binaries
 	// Remove binaries and symlinks
+	if err := removeCLIAlias(defaultCLIAliasPath, defaultCLIPath); err != nil {
+		warnings = append(warnings, fmt.Sprintf("remove vxx alias: %v", err))
+	}
 	for _, p := range []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl"} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
@@ -961,10 +995,11 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		fi := fileInstance{
 			ID: inst.InstanceID,
 			Panel: filePanelConfig{
-				URL:      inst.Panel.URL,
-				TokenEnv: inst.Panel.TokenEnv,
-				NodeID:   inst.Panel.NodeID,
-				NodeType: inst.Panel.NodeType,
+				BearerToken: inst.Panel.BearerToken,
+				URL:         inst.Panel.URL,
+				TokenEnv:    inst.Panel.TokenEnv,
+				NodeID:      inst.Panel.NodeID,
+				NodeType:    inst.Panel.NodeType,
 			},
 			Kernel: fileKernelConfig{
 				Type:         inst.Kernel.Type,
@@ -1073,6 +1108,9 @@ func writeInstallMeta(path string, root *config.RootConfig) error {
 }
 
 func instanceMode(inst config.Config) string {
+	if inst.Panel.BearerToken {
+		return "vnode"
+	}
 	if inst.IsMachineMode() {
 		return "machine"
 	}
@@ -1291,6 +1329,8 @@ func runConfig(args []string) error {
 	switch args[0] {
 	case "init":
 		return runConfigInit(args[1:])
+	case "vnode-init":
+		return initConfig(args[1:], os.Stdin)
 	case "health-port":
 		return runConfigHealthPort(args[1:])
 	default:
@@ -1307,6 +1347,10 @@ func runConfig(args []string) error {
 //	INSTANCE_ID=<generated-id>
 //	ENV_KEY=<credential-env-var-name>
 func runConfigInit(args []string) error {
+	return initConfig(args, nil)
+}
+
+func initConfig(args []string, registration io.Reader) error {
 	var (
 		configIn       string
 		configOut      string
@@ -1413,8 +1457,17 @@ func runConfigInit(args []string) error {
 		}
 	}
 
-	if mode == "" {
-		return errors.New("--mode is required (node or machine)")
+	if (registration != nil) != (mode == "vnode") || (mode != "node" && mode != "machine" && mode != "vnode") {
+		return errors.New("invalid config mode; use config vnode-init for vnode")
+	}
+	if mode == "vnode" {
+		if nodeID <= 0 || uint64(nodeID) > 4294967295 || machineID != 0 || token != "" || credentialsOut == "" || configOut == "" {
+			return errors.New("vnode requires a valid node ID, output and credentials-out")
+		}
+		panelURL = strings.TrimSuffix(panelURL, "/")
+		if err := validateOrigin(panelURL); err != nil {
+			return err
+		}
 	}
 	if panelURL == "" {
 		return errors.New("--panel-url is required")
@@ -1485,6 +1538,8 @@ func runConfigInit(args []string) error {
 		if loaded, loadErr := loadWritableRootConfig(configIn); loadErr == nil {
 			root = loaded
 			hasExisting = len(root.Instances) > 0 || root.Config.Panel.URL != "" || root.Config.Kernel.Type != ""
+		} else if mode == "vnode" {
+			return loadErr
 		}
 	}
 
@@ -1518,11 +1573,20 @@ func runConfigInit(args []string) error {
 	replaceIndex := -1
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
+			if existing.Panel.BearerToken != (mode == "vnode") {
+				return errors.New("refusing to replace a different panel mode at the same URL and node ID")
+			}
 			if !existing.Kernel.BlockList.IsZero() {
 				inst.Kernel.BlockList = existing.Kernel.BlockList
 			}
 			replaceIndex = i
 			break
+		}
+	}
+	if mode == "vnode" {
+		token, err = enrollVNode(&inst, registration, installRoot, credentialsIn, replaceIndex >= 0)
+		if err != nil {
+			return err
 		}
 	}
 	if blockListURL != "" {

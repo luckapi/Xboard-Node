@@ -3,8 +3,10 @@ package blocklist
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -21,38 +23,54 @@ const defaultHTTPTimeout = 10 * time.Second
 // LoadRules reads node-side blocklist sources and converts them to structured
 // block route rules. It is intentionally limited to line-based lists such as
 // Rakau/blockList, where comments start with # and each non-empty line is a
-// domain suffix, keyword, or IP CIDR.
+// domain suffix, keyword, or IP CIDR. An error may accompany usable rules from
+// other sources.
 func LoadRules(ctx context.Context, cfg config.BlockListConfig) ([]model.CustomRouteRule, error) {
 	if !cfg.EffectiveEnabled() {
 		return nil, nil
 	}
 
 	var parsed parsedList
-	if path := strings.TrimSpace(cfg.Path); path != "" {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, fmt.Errorf("open blocklist path %q: %w", path, err)
-		}
-		if err := parsed.read(f); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("parse blocklist path %q: %w", path, err)
-		}
-		if err := f.Close(); err != nil {
-			return nil, fmt.Errorf("close blocklist path %q: %w", path, err)
+	var sourceErrors error
+	path, url := strings.TrimSpace(cfg.Path), strings.TrimSpace(cfg.URL)
+	if path != "" {
+		parsed, sourceErrors = readPath(path)
+		if sourceErrors != nil {
+			parsed = parsedList{}
 		}
 	}
 
-	if url := strings.TrimSpace(cfg.URL); url != "" {
-		if err := parsed.readURL(ctx, url); err != nil {
-			return nil, err
+	if url != "" {
+		var source parsedList
+		err := source.readURL(ctx, url)
+		if err == nil {
+			if parsed.domains == nil {
+				parsed = source
+			} else {
+				parsed.merge(source)
+			}
 		}
+		sourceErrors = errors.Join(sourceErrors, err)
 	}
 
 	rule := parsed.rule()
 	if !hasRouteMatch(rule.Match) {
-		return nil, nil
+		return nil, sourceErrors
 	}
-	return []model.CustomRouteRule{rule}, nil
+	return []model.CustomRouteRule{rule}, sourceErrors
+}
+
+func readPath(path string) (parsedList, error) {
+	var parsed parsedList
+	f, err := os.Open(path)
+	if err != nil {
+		return parsed, fmt.Errorf("open blocklist path %q: %w", path, err)
+	}
+	defer f.Close()
+	if err := parsed.read(f); err != nil {
+		return parsed, fmt.Errorf("parse blocklist path %q: %w", path, err)
+	}
+	return parsed, nil
 }
 
 type parsedList struct {
@@ -60,6 +78,14 @@ type parsedList struct {
 	domains        map[string]struct{}
 	domainSuffixes map[string]struct{}
 	ipcidrs        map[string]struct{}
+}
+
+func (p *parsedList) merge(other parsedList) {
+	p.ensure()
+	maps.Copy(p.domainKeywords, other.domainKeywords)
+	maps.Copy(p.domains, other.domains)
+	maps.Copy(p.domainSuffixes, other.domainSuffixes)
+	maps.Copy(p.ipcidrs, other.ipcidrs)
 }
 
 func (p *parsedList) read(r io.Reader) error {

@@ -11,7 +11,12 @@ Supported combinations:
 | TLS 1.3 | Dedicated TLS connection | Length-prefixed datagrams | Optional |
 | QUIC v1 | Bidirectional streams | QUIC DATAGRAM with fragmentation | Optional |
 
-ALPN is always `nw3`; 0-RTT is disabled. Morph defaults to enabled. Both
+ALPN is always `nw3`; 0-RTT is disabled. Morph defaults to enabled with
+ChaCha20 and Full masking, preserving this backend's legacy wire format.
+It supports all combinations of
+[AES-128-CTR or ChaCha20](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/cipher.md)
+and [Full or Core](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/grade.md).
+Both ends must agree on these settings; there is no negotiation. Both
 TCP and UDP listeners default to the node port. `network: tcp` enables TLS
 only; `network: udp` enables QUIC only; `network: both` enables both.
 
@@ -30,6 +35,9 @@ standalone:
     network: both
     network_settings:
       morph: true
+      cipher: chacha
+      grade: full
+      udp_mode: target
     tls: 1
   users:
     - id: 1
@@ -46,11 +54,21 @@ the example self-signed certificate requires client trust/pinning setup.
 
 ## Panel Integration
 
-The node accepts `protocol: nw3`, `network` and `network_settings.morph` from
-the panel, and preserves UUID-to-user-ID attribution for existing traffic
-reports. The Xboard panel and subscription generator must separately support
-these fields and the NW3 Shared Key mapping. Upgrading this node does not add
-NW3 menus or subscriptions to the panel.
+The node accepts the panel's `networkSettings` object (`morph` boolean,
+`cipher`: `chacha`/`aes`, `grade`: `full`/`core`). Standalone YAML uses
+`network_settings`. Missing fields keep the legacy defaults. Settings changes
+are applied through the existing node configuration reload and preserve the
+UUID-to-user-ID mapping. See [VxxPN contract](docs-vnode.md).
+
+Both carriers support either UDP application format. The default
+`udp_mode: target` preserves fixed-target flows. Set `udp_mode: socket`
+to use the [3.6.x UDP Socket Extension](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/udp-socket.md).
+The latter sends READY before receiving addresses; each destination is
+routed separately (up to 64 per association, eight queued packets each).
+Do not mix UDP formats on one listener. The TCP application flow is unchanged.
+The compatibility-only `nw3_version: "3.6.1"` profile from v1.0.4 defaults
+to aes/core/socket and requires the authenticated Morph TCP prelude. Avoid
+that field on new nodes; set the three independent options instead.
 
 User updates atomically replace credentials. Removing a user or changing
 their key closes that identity's TLS/QUIC sessions without interrupting other
@@ -69,13 +87,13 @@ attempts, and 4096 business flows. QUIC connection receive windows remain at
 64 KiB before authentication and may grow to 4 MiB afterward. Handshake and
 flow-setup reads are bounded by five and ten seconds respectively.
 
-Morph follows Core section 12: TCP receivers consume the 64-byte prelude
+By default Morph follows Core section 12: TCP receivers consume the 64-byte prelude
 without requiring the newer Nowhere application's authenticated-prelude
 extension. TLS/QUIC exporter authentication still authorizes every connection.
 Modern client preludes are accepted, but this server does not claim to enforce
 the extension's additional replay-window policy.
 
-NW3 waits for target setup before READY, so routing uses its declared target
+TCP and fixed-target UDP wait for target setup before READY, so routing uses the declared target
 domain/IP rather than waiting for application payload sniffing. Domain rules
 cannot discover an additional SNI/Host name hidden behind an IP-only target.
 

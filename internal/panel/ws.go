@@ -214,6 +214,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
+		NetDialContext:   dialPanel,
 	}
 	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {

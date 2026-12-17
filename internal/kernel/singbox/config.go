@@ -59,6 +59,13 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 
 	inbound := buildInbound(nc, users, tc)
 	if inbound != nil {
+		if inbound["type"] == sudoku.Type && kcfg.SudokuProxyObserve {
+			inbound["proxy_observe"] = true
+			inbound["relay_device_ip"] = kcfg.SudokuRelayDeviceIP
+		}
+		if inbound["type"] == sudoku.Type && len(kcfg.SudokuTrustedProxies) != 0 {
+			inbound["trusted_proxies"] = kcfg.SudokuTrustedProxies
+		}
 		cfg["inbounds"] = []M{inbound}
 	}
 
@@ -84,8 +91,40 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		}
 	}
 
+	applyOutboundNetwork(cfg, kcfg.OutboundNetwork)
 	mergeCustomSingbox(cfg, kcfg)
 	return cfg
+}
+
+func applyOutboundNetwork(cfg M, network config.OutboundNetwork) {
+	if network.IsDefault() {
+		return
+	}
+	dns := M{}
+	switch network.IP {
+	case "v4":
+		dns["strategy"] = "prefer_ipv4"
+	case "v6":
+		dns["strategy"] = "prefer_ipv6"
+	}
+	if len(network.DNS) > 0 {
+		servers := make([]M, 0, len(network.DNS))
+		evaluate := make([]M, 0, len(network.DNS))
+		respond := make([]M, 0, len(network.DNS))
+		for i, addr := range network.DNS {
+			tag := fmt.Sprintf("xbnode-dns-%d", i+1)
+			servers = append(servers, M{"type": "udp", "tag": tag, "server": addr})
+			evaluate = append(evaluate, M{"action": "evaluate", "server": tag, "tag": tag})
+			respond = append(respond, M{"action": "respond", "match_response": tag, "response_rcode": "NOERROR", "race": true})
+		}
+		dns["servers"] = servers
+		dns["final"] = servers[0]["tag"]
+		if len(servers) > 1 {
+			// A failed or slow resolver must not suppress another resolver's answer.
+			dns["rules"] = append(evaluate, respond...)
+		}
+	}
+	cfg["dns"] = dns
 }
 
 // outboundConfigToSingbox converts a structured OutboundConfig (from the panel)
@@ -497,6 +536,11 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return base
 	case "nw3":
 		base["type"] = nw3.Type
+		for _, field := range []string{"cipher", "grade", "udp_mode", "nw3_version"} {
+			if value, ok := nc.NetworkSettings[field]; ok {
+				base[field] = value
+			}
+		}
 		base["tls"] = buildTLSConfig(nc, tc)
 		base["network"] = "both"
 		base["morph"] = true

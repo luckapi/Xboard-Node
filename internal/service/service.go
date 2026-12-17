@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"sort"
 	"strings"
@@ -18,6 +18,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
+	"github.com/cedar2025/xboard-node/internal/device"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -143,15 +144,19 @@ func NewWithControlPlane(cfg *config.Config, cp controlplane.ControlPlane) *Serv
 func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	certMgr := cert.NewManager(cfg.Cert)
 
+	kernelCfg := cfg.Kernel
+	if cfg.Panel.BearerToken && cfg.Panel.MachineID == 0 && !cfg.IsStandalone() {
+		kernelCfg.DeviceGate = device.Shared
+	}
 	var k kernel.Kernel
 	switch cfg.Kernel.Type {
 	case "singbox":
-		k = singbox.New(cfg.Kernel)
+		k = singbox.New(kernelCfg)
 	case "xray":
-		k = xray.New(cfg.Kernel)
+		k = xray.New(kernelCfg)
 	default:
 		nlog.Core().Warn("unsupported kernel type, defaulting to sing-box", "type", cfg.Kernel.Type)
-		k = singbox.New(cfg.Kernel)
+		k = singbox.New(kernelCfg)
 	}
 
 	l := limiter.New()
@@ -682,7 +687,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		if usersChanged && !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
 		} else if usersChanged {
-			s.updateUserState(result.users)
+			s.prepareUserState(result.users, result.userHash)
 		}
 	}
 
@@ -697,16 +702,17 @@ func (s *Service) updateUserState(users []model.UserSpec) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
-	_, _ = s.prepareUserState(users)
+	s.prepareUserState(users, "")
 }
 
-func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.UserSpec, prevHash string) {
+func (s *Service) prepareUserState(users []model.UserSpec, hash string) (prevUsers []model.UserSpec, prevHash string) {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
 
 	s.metricsMu.RLock()
-	prevUsers = append([]model.UserSpec(nil), s.lastUsers...)
+	// Published slices are replaced, never edited. Keep the old snapshot for rollback.
+	prevUsers = s.lastUsers
 	s.metricsMu.RUnlock()
 	prevHash = s.lastUserHash
 
@@ -716,7 +722,10 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.metricsMu.Lock()
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
-	s.lastUserHash = computeUserHash(users)
+	if hash == "" {
+		hash = computeUserHash(users)
+	}
+	s.lastUserHash = hash
 	return prevUsers, prevHash
 }
 
@@ -776,7 +785,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return
 	}
 
-	prevUsers, prevHash := s.prepareUserState(users)
+	prevUsers, prevHash := s.prepareUserState(users, newHash)
 	added, removed, err := s.kernel.UpdateUsers(users)
 	if err != nil {
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
@@ -784,9 +793,6 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 			s.restoreUserState(prevUsers, prevHash)
 		}
 		return
-	}
-	if newHash != "" {
-		s.lastUserHash = newHash
 	}
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
@@ -802,22 +808,17 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if deltaUsers == nil || len(deltaUsers) == 0 {
 			return
 		}
-		merged := mergeUsers(s.lastUsers, deltaUsers)
+		merged, replaced := mergeUsers(s.lastUsers, deltaUsers)
 
 		if !s.ensureRunning() {
 			return
 		}
 
-		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
-					break
-				}
-			}
+		if len(replaced) > 0 {
+			s.kernel.RemoveUsers(replaced)
 		}
 
-		prevUsers, prevHash := s.prepareUserState(merged)
+		prevUsers, prevHash := s.prepareUserState(merged, "")
 		added, err := s.kernel.AddUsers(deltaUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
@@ -842,7 +843,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
-		prevUsers, prevHash := s.prepareUserState(filtered)
+		prevUsers, prevHash := s.prepareUserState(filtered, "")
 		removed, err := s.kernel.RemoveUsers(deltaUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
@@ -863,27 +864,29 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 
 // mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
 // appended, existing users have their properties overwritten.
-func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
-	// Handle nil slices
-	if base == nil {
-		base = []model.UserSpec{}
+func mergeUsers(base, delta []model.UserSpec) (merged, replaced []model.UserSpec) {
+	// Index the smaller update, not the entire node. Keep base order for hashing.
+	pending := make(map[int]int, len(delta))
+	for i, u := range delta {
+		pending[u.ID] = i
 	}
-	if delta == nil {
-		return base
+	merged = make([]model.UserSpec, len(base), len(base)+len(delta))
+	copy(merged, base)
+	for i, old := range base {
+		if j, ok := pending[old.ID]; ok {
+			if old.UUID != delta[j].UUID {
+				replaced = append(replaced, old)
+			}
+			merged[i] = delta[j]
+			delete(pending, old.ID)
+		}
 	}
-
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
-		m[u.ID] = u
+	for i, u := range delta {
+		if j, ok := pending[u.ID]; ok && i == j {
+			merged = append(merged, u)
+		}
 	}
-	for _, u := range delta {
-		m[u.ID] = u
-	}
-	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
-	}
-	return out
+	return merged, replaced
 }
 
 // subtractUsers returns base with all users in delta removed.
@@ -1137,22 +1140,34 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 // computeUserHash returns a deterministic hash of the user list for change detection.
 // Uses direct byte encoding instead of binary.Write to avoid reflection overhead.
 func computeUserHash(users []model.UserSpec) string {
-	sorted := make([]model.UserSpec, len(users))
-	copy(sorted, users)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	var order []int
+	if !sort.SliceIsSorted(users, func(i, j int) bool { return users[i].ID < users[j].ID }) {
+		order = make([]int, len(users))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool { return users[order[i]].ID < users[order[j]].ID })
+	}
 
 	h := sha256.New()
-	var buf [8]byte
-	for _, u := range sorted {
-		binary.LittleEndian.PutUint64(buf[:], uint64(u.ID))
-		h.Write(buf[:])
-		io.WriteString(h, u.UUID)
-		binary.LittleEndian.PutUint64(buf[:], uint64(u.SpeedLimit))
-		h.Write(buf[:])
-		binary.LittleEndian.PutUint64(buf[:], uint64(u.DeviceLimit))
-		h.Write(buf[:])
+	// Buffer the original hash encoding without allocating a byte slice per UUID.
+	buf := make([]byte, 0, 4096)
+	for i := range users {
+		if order != nil {
+			i = order[i]
+		}
+		u := users[i]
+		if len(buf)+24+len(u.UUID) > cap(buf) {
+			h.Write(buf)
+			buf = buf[:0]
+		}
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(u.ID))
+		buf = append(buf, u.UUID...)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(u.SpeedLimit))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(u.DeviceLimit))
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+	h.Write(buf)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ─── Device management ──────────────────────────────────────────────────

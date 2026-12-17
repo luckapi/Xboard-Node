@@ -129,6 +129,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	// Publish fully initialized accounting before listeners create serving
 	// goroutines. Appending trackers after Start races early TCP/QUIC flows.
 	tracker := NewConnTracker(0)
+	tracker.gate = s.cfg.DeviceGate
 	tracker.SetUserMap(buildUserMap(users))
 	if s.speedLimitFunc != nil {
 		tracker.SetSpeedLimitFunc(s.speedLimitFunc)

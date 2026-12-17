@@ -1,4 +1,4 @@
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+VERSION ?= $(shell cat VERSION)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 NODE_TAGS := with_quic with_utls with_wireguard with_acme with_clash_api
@@ -37,7 +37,7 @@ build-all: build-linux build-linux-arm64
 
 # Run tests
 test: deps
-	go test -v -race -count=1 -tags "$(NODE_TAGS)" ./internal/... ./cmd/... $(KERNEL_TEST_PACKAGES)
+	go test -v -race -count=1 -tags "$(NODE_TAGS)" ./internal/... ./cmd/... ./pkg/... $(KERNEL_TEST_PACKAGES)
 
 # Clean build artifacts
 clean:
@@ -51,6 +51,7 @@ docker:
 install: build
 	sudo cp xboard-node /usr/local/bin/
 	sudo cp xbctl /usr/local/bin/
+	@if [ ! -e /usr/local/bin/vxx ] && [ ! -L /usr/local/bin/vxx ]; then sudo ln -s /usr/local/bin/xbctl /usr/local/bin/vxx; fi
 	sudo mkdir -p /etc/xboard-node
 	@if [ ! -f /etc/xboard-node/config.yml ]; then \
 		sudo cp config.yml.example /etc/xboard-node/config.yml; \
