@@ -1,0 +1,24 @@
+{
+  "dns": {
+    "servers": [
+      { "type": "local", "tag": "system" },
+      { "type": "udp", "tag": "unlock", "server": "__DNS_IP__", "server_port": 53 }
+    ],
+    "rules": [
+      { "rule_set": ["google-gemini"], "action": "route", "server": "unlock" }
+    ],
+    "final": "system"
+  },
+  "route": {
+    "rule_set": [
+      {
+        "type": "remote",
+        "tag": "google-gemini",
+        "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs",
+        "initial_path": "/etc/xboard-node/google-gemini.srs",
+        "update_interval": "24h"
+      }
+    ]
+  }
+}
